@@ -8,6 +8,7 @@ extern {
     enum Tok<'input> {
         "," => Tok::Comma,
         "-" => Tok::Minus,
+        "+" => Tok::Plus,
         "(" => Tok::LParen,
         ")" => Tok::RParen,
         Num => Tok::Num(<i32>),
@@ -24,6 +25,7 @@ pub Item: Option<i32> = {
 Checked: i32 = {
     Num,
     "-" Num =>? Err(ParseError::User { error: "negative" }),
+    <l:@L> "+" =>? Err(ParseError::InvalidToken { location: l }),
 };
 
 Record: () = <l:@L> <error:!> <r:@R> => errors.push((l, error, r));

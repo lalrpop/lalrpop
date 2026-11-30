@@ -88,9 +88,9 @@ If a [fallible action](007_fallible_actions.md) returns an error, a matching
 the input consumed by the failed action. Its `dropped_tokens` field contains
 only the additional tokens discarded while looking for a place to continue.
 
-Error recovery can only handle errors reported at the parser level, not the
-lexer level.  This means that an "InvalidToken" error (or similar from a custom
-lexer) will not be recoverable.  In order to recover from lexer errors, you can
+Errors returned directly by the lexer bypass the grammar’s recovery rules.
+For example, the built-in lexer stops parsing when it returns an `InvalidToken`
+error. To recover from lexer errors, you can
 add an `Error` token to the lexer, and rather than returning a lexer error,
 return a valid `Error` token.  A worked example for [custom lexer]s is
 available in the book.  The same approach will work for the built in lexer as

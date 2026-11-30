@@ -678,6 +678,23 @@ fn error_recovery_from_fallible_actions() {
     use util::tok::tokenize;
 
     let mut errors = vec![];
+    assert_eq!(
+        ItemParser::new().parse(&mut errors, [(8, Tok::Plus, 9)]),
+        Ok(None)
+    );
+    assert_eq!(
+        errors,
+        [(
+            8,
+            ErrorRecovery {
+                error: ParseError::InvalidToken { location: 8 },
+                dropped_tokens: vec![],
+            },
+            9
+        )]
+    );
+    errors.clear();
+
     let negative = ErrorRecovery {
         error: ParseError::User { error: "negative" },
         dropped_tokens: vec![],
