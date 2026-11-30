@@ -333,37 +333,31 @@ where
             opt_lookahead, opt_token_index,
         );
 
-        let (error, failed_span, mut failed_empty) = if let Some((index, error)) = action_error {
-            let Some(span) = self.definition.take_failed_reduction_span() else {
-                return NextToken::Done(Err(error));
+        let (mut error, mut failed_span, mut failed_empty) =
+            if let Some((index, error)) = action_error {
+                let Some((start, end, empty)) = self.unwind_failed_reduction() else {
+                    return NextToken::Done(Err(error));
+                };
+                (error, Some((start, end)), empty.then_some(index))
+            } else {
+                if !self.definition.uses_error_recovery() {
+                    return NextToken::Done(Err(
+                        self.unrecognized_token_error(opt_lookahead, &self.states)
+                    ));
+                }
+                (
+                    self.unrecognized_token_error(opt_lookahead.clone(), &self.states),
+                    None,
+                    None,
+                )
             };
-            // If a recovery action also fails, retrying it at the same token
-            // could repeat the same reduction indefinitely.
-            if self.recovering {
-                return NextToken::Done(Err(error));
-            }
-            let remaining_states = self.symbols.len() + 1;
-            let empty = (remaining_states == self.states.len()).then_some(index);
-            self.states.truncate(remaining_states);
-            (error, Some(span), empty)
-        } else {
-            if !self.definition.uses_error_recovery() {
-                return NextToken::Done(Err(
-                    self.unrecognized_token_error(opt_lookahead, &self.states)
-                ));
-            }
-            (
-                self.unrecognized_token_error(opt_lookahead.clone(), &self.states),
-                None,
-                None,
-            )
-        };
 
         let mut dropped_tokens = vec![];
 
         // We are going to insert ERROR into the lookahead. So, first,
         // perform all reductions from current state triggered by having
         // ERROR in the lookahead.
+        let mut recovery_depth = self.states.len();
         loop {
             let state = self.top_state();
             let action = self.definition.error_action(state);
@@ -376,12 +370,29 @@ where
             if let Some(reduce_index) = action.as_reduce() {
                 debug!("\\\\ reducing: {:?}", reduce_index);
 
-                if let Some(result) =
-                    self.reduce(reduce_index, opt_lookahead.as_ref().map(|l| &l.0))
-                {
-                    debug!("\\\\ reduced to a result");
-
-                    return NextToken::Done(result);
+                match self.reduce(reduce_index, opt_lookahead.as_ref().map(|l| &l.0)) {
+                    None => continue,
+                    Some(Ok(value)) => return NextToken::Done(Ok(value)),
+                    Some(Err(action_error)) => {
+                        let Some((start, end, empty)) = self.unwind_failed_reduction() else {
+                            return NextToken::Done(Err(action_error));
+                        };
+                        if let Some((left, _)) = &mut failed_span {
+                            if !empty {
+                                *left = start;
+                            }
+                        } else {
+                            error = action_error;
+                            failed_span = Some((start, end));
+                        }
+                        // A sequence of empty productions can return to the same
+                        // stack. Search for an outer recovery point before retrying it.
+                        if self.states.len() >= recovery_depth {
+                            break;
+                        }
+                        recovery_depth = self.states.len();
+                        failed_empty = empty.then_some(reduce_index);
+                    }
                 }
             } else {
                 break;
@@ -642,6 +653,19 @@ where
     ) -> Option<ParseResult<D>> {
         self.definition
             .reduce(action, lookahead_start, &mut self.states, &mut self.symbols)
+    }
+
+    fn unwind_failed_reduction(&mut self) -> Option<(D::Location, D::Location, bool)> {
+        let (start, end) = self.definition.take_failed_reduction_span()?;
+        // Retrying a failed recovery before consuming another token could
+        // repeat the same action indefinitely.
+        if self.recovering {
+            return None;
+        }
+        let remaining_states = self.symbols.len() + 1;
+        let empty = self.states.len() == remaining_states;
+        self.states.truncate(remaining_states);
+        Some((start, end, empty))
     }
 
     fn unrecognized_token_error(

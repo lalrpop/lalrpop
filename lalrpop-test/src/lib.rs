@@ -751,6 +751,25 @@ fn error_recovery_from_an_empty_action_or_a_failing_recovery_action() {
 }
 
 #[test]
+fn error_recovery_from_an_action_reduced_on_the_error_token() {
+    let mut errors = vec![];
+    let result = error_recovery_fallible::DuringRecoveryParser::new()
+        .parse(&mut errors, util::tok::tokenize("(-3,)"));
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        errors,
+        [(
+            0,
+            ErrorRecovery {
+                error: ParseError::User { error: "negative" },
+                dropped_tokens: vec![(6, Tok::Comma, 7), (8, Tok::RParen, 9)],
+            },
+            9
+        )]
+    );
+}
+
+#[test]
 fn error_recovery_without_a_matching_rule_returns_the_action_error() {
     let mut tokens = util::tok::tokenize("(-3,")
         .into_iter()
