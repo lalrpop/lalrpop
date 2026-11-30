@@ -1,0 +1,54 @@
+use crate::util::tok::Tok;
+use lalrpop_util::{ErrorRecovery, ParseError};
+
+grammar<'e, 'input>(errors: &'e mut Vec<(usize, ErrorRecovery<usize, Tok<'input>, &'static str>, usize)>);
+
+extern {
+    type Location = usize;
+    enum Tok<'input> {
+        "," => Tok::Comma,
+        "-" => Tok::Minus,
+        "(" => Tok::LParen,
+        ")" => Tok::RParen,
+        Num => Tok::Num(<i32>),
+    }
+}
+
+pub List: Vec<Option<i32>> = (<Item> ",")*;
+
+pub Item: Option<i32> = {
+    Checked => Some(<>),
+    Record => None,
+};
+
+Checked: i32 = {
+    Num,
+    "-" Num =>? Err(ParseError::User { error: "negative" }),
+};
+
+Record: () = <l:@L> <error:!> <r:@R> => errors.push((l, error, r));
+
+pub Wrapped: () = {
+    "(" Checked ")" => (),
+    Record,
+};
+
+pub FailingRecovery: () = {
+    Checked => (),
+    ! =>? Err(ParseError::User { error: "recovery failed" }),
+};
+
+pub Empty: () = {
+    Missing,
+    Record,
+};
+
+Missing: () = =>? Err(ParseError::User { error: "missing" });
+
+pub NestedEmpty: () = {
+    "(" Missing "," ")" => (),
+    "(" Missing ! ")" => (),
+    Record,
+};
+
+pub Strict: () = "(" Checked "," ")" => ();

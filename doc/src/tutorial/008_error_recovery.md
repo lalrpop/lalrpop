@@ -83,6 +83,11 @@ fn calculator7() {
 }
 ```
 
+If a [fallible action](007_fallible_actions.md) returns an error, a matching
+`!` receives that error in its `ErrorRecovery` value. The span of `!` includes
+the input consumed by the failed action. Its `dropped_tokens` field contains
+only the additional tokens discarded while looking for a place to continue.
+
 Error recovery can only handle errors reported at the parser level, not the
 lexer level.  This means that an "InvalidToken" error (or similar from a custom
 lexer) will not be recoverable.  In order to recover from lexer errors, you can

@@ -73,6 +73,7 @@ struct TableDriven<'grammar> {
     variant_names: Map<Symbol, String>,
     variants: Map<TypeRepr, String>,
     reduce_functions: Set<usize>,
+    recover_action_errors: bool,
 }
 
 impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDriven<'grammar>> {
@@ -136,6 +137,8 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
                 variant_names: Map::new(),
                 variants: Map::new(),
                 reduce_functions: Set::new(),
+                recover_action_errors: grammar.uses_error_recovery
+                    && grammar.action_fn_defns.iter().any(|action| action.fallible),
             },
         )
     }
@@ -180,6 +183,13 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         rust!(self.out, "{{");
         for param in &machine.fields {
             rust!(self.out, "{name}: {ty},", name = param.name, ty = param.ty,);
+        }
+        if self.custom.recover_action_errors {
+            rust!(
+                self.out,
+                "{p}failed_span: Option<({loc_type}, {loc_type})>,",
+                p = self.prefix
+            );
         }
         rust!(
             self.out,
@@ -358,6 +368,15 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         rust!(self.out, "}}");
 
         rust!(self.out, "");
+        if self.custom.recover_action_errors {
+            rust!(
+                self.out,
+                "fn take_failed_reduction_span(&mut self) -> Option<(Self::Location, Self::Location)> {{"
+            );
+            rust!(self.out, "self.{p}failed_span.take()", p = self.prefix);
+            rust!(self.out, "}}");
+            rust!(self.out, "");
+        }
         rust!(self.out, "fn reduce(");
         rust!(self.out, "&mut self,");
         rust!(self.out, "action: {state_type},", state_type = state_type);
@@ -385,6 +404,9 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         rust!(self.out, "start_location,");
         rust!(self.out, "states,");
         rust!(self.out, "symbols,");
+        if self.custom.recover_action_errors {
+            rust!(self.out, "&mut self.{p}failed_span,", p = self.prefix);
+        }
         rust!(self.out, "{},", phantom_data_expr);
         rust!(self.out, ")");
         rust!(self.out, "}}");
@@ -719,6 +741,9 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         for Parameter { name, .. } in &self.grammar.parameters {
             rust!(self.out, "{},", name);
         }
+        if self.custom.recover_action_errors {
+            rust!(self.out, "{p}failed_span: None,", p = self.prefix);
+        }
         rust!(
             self.out,
             "{p}phantom: {phantom},",
@@ -906,7 +931,7 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         let loc_type = self.types.terminal_loc_type();
         let spanned_symbol_type = self.spanned_symbol_type();
 
-        let parameters = vec![
+        let mut parameters = vec![
             format!("{}action: {}", self.prefix, self.custom.state_type),
             format!("{}lookahead_start: Option<&{}>", self.prefix, loc_type),
             format!(
@@ -917,8 +942,14 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
                 "{}symbols: &mut alloc::vec::Vec<{}>",
                 self.prefix, spanned_symbol_type,
             ),
-            format!("_: {}", self.phantom_data_type()),
         ];
+        if self.custom.recover_action_errors {
+            parameters.push(format!(
+                "{}failed_span: &mut Option<({loc_type}, {loc_type})>",
+                self.prefix
+            ));
+        }
+        parameters.push(format!("_: {}", self.phantom_data_type()));
 
         self.out
             .fn_header(&Visibility::Priv, format!("{}reduce", self.prefix))
@@ -1131,7 +1162,18 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
                 Sep(", ", &args)
             );
             rust!(self.out, "Ok(v) => v,");
-            rust!(self.out, "Err(e) => return Some(Err(e)),");
+            if self.custom.recover_action_errors {
+                rust!(self.out, "Err(e) => {{");
+                rust!(
+                    self.out,
+                    "*{p}failed_span = Some(({p}start, {p}end));",
+                    p = self.prefix
+                );
+                rust!(self.out, "return Some(Err(e));");
+                rust!(self.out, "}}");
+            } else {
+                rust!(self.out, "Err(e) => return Some(Err(e)),");
+            }
             rust!(self.out, "}};");
         } else {
             rust!(
