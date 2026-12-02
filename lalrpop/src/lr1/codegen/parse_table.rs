@@ -362,9 +362,10 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
 
         rust!(self.out, "");
         if self.custom.recover_action_errors {
+            rust!(self.out, "fn reduce(");
             rust!(
                 self.out,
-                "fn reduce(&mut self, action: {state_type}, start_location: Option<&Self::Location>,"
+                "&mut self, action: {state_type}, start_location: Option<&Self::Location>,"
             );
             rust!(
                 self.out,
