@@ -124,6 +124,17 @@ impl<'input, E> Iterator for Matcher<'input, '_, E> {
                     }));
                 }
             };
+            // A match that consumes no input can never make progress. Skip
+            // patterns already treated this as an invalid token. Real tokens
+            // must too: a nullable regex such as `a*` otherwise yields an empty
+            // token forever, and a Kleene star in the grammar loops
+            // (https://github.com/lalrpop/lalrpop/issues/491).
+            if longest_match == 0 {
+                return Some(Err(ParseError::InvalidToken {
+                    location: start_offset,
+                }));
+            }
+
             let index = (0..self.dfa.match_len(&self.cache, match_state))
                 .map(|n| {
                     self.dfa
@@ -140,15 +151,35 @@ impl<'input, E> Iterator for Matcher<'input, '_, E> {
             self.consumed = end_offset;
 
             if self.skip_vec[index] {
-                if longest_match == 0 {
-                    return Some(Err(ParseError::InvalidToken {
-                        location: start_offset,
-                    }));
-                }
                 continue;
             }
 
             return Some(Ok((start_offset, Token(index, result), end_offset)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ParseError;
+
+    #[test]
+    fn zero_length_token_is_invalid() {
+        // A regex that matches the empty string must not be yielded as a token.
+        // Otherwise `r"a*"*` in a grammar loops forever on input that matches
+        // nothing (https://github.com/lalrpop/lalrpop/issues/491).
+        let builder = MatcherBuilder::new([("a*", false), ("b", false)]).unwrap();
+        let mut matcher = builder.matcher::<&str>("c");
+        let first = matcher.next();
+        assert!(
+            matches!(first, Some(Err(ParseError::InvalidToken { location: 0 }))),
+            "zero-length token must be rejected, got {first:?}"
+        );
+
+        let mut matcher = builder.matcher::<&str>("aaab");
+        assert_eq!(matcher.next().unwrap().unwrap(), (0, Token(0, "aaa"), 3));
+        assert_eq!(matcher.next().unwrap().unwrap(), (3, Token(1, "b"), 4));
+        assert!(matcher.next().is_none());
     }
 }

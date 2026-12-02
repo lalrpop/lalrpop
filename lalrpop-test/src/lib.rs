@@ -183,6 +183,9 @@ mod user_defined_error_visibility;
 
 lalrpop_mod_test!(zero_length_match);
 
+// Nullable tokens such as `a*` must not loop the parser. See issue #491.
+lalrpop_mod_test!(issue_491);
+
 lalrpop_mod_test!(loc_clone);
 mod loc_clone_issue1064;
 
@@ -1250,6 +1253,26 @@ fn test_nested_pattern_string_error() {
 fn test_zero_length_match() {
     let res = zero_length_match::AParser::new().parse("B");
     assert!(matches!(res, Err(ParseError::InvalidToken { location: _ })));
+}
+
+#[test]
+fn test_issue_491_nullable_token_does_not_loop() {
+    // Valid inputs still parse: the `*` may be empty, or `a*` may match text.
+    assert_eq!(issue_491::FooParser::new().parse("b").unwrap(), ());
+    assert_eq!(issue_491::FooParser::new().parse("aaab").unwrap(), ());
+    assert_eq!(issue_491::FooParser::new().parse("a b").unwrap(), ());
+
+    // Invalid input must fail instead of shifting empty `a*` tokens forever.
+    let res = issue_491::FooParser::new().parse("c");
+    assert!(
+        matches!(res, Err(ParseError::InvalidToken { location: 0 })),
+        "got {res:?}"
+    );
+    let res = issue_491::FooParser::new().parse("aac");
+    assert!(
+        matches!(res, Err(ParseError::InvalidToken { location: 2 })),
+        "got {res:?}"
+    );
 }
 
 #[test]
