@@ -24,8 +24,9 @@ use lalrpop_util::ErrorRecovery;
 grammar<'err>(errors: &'err mut Vec<ErrorRecovery<usize, Token<'input>, &'static str>>);
 ```
 
-The ErrorRecovery struct wraps ParseError to add a second field referencing the
-skipped characters.
+The value of `!` is an [`ErrorRecovery`](https://docs.rs/lalrpop-util/latest/lalrpop_util/struct.ErrorRecovery.html).
+Its `error` field holds the original parse error. Its `dropped_tokens` field
+lists the input tokens discarded while looking for a place to continue.
 
 Since an alternative containing `!` is expected to return the same type of
 value as the other alternatives in the production we add an extra variant to
@@ -41,9 +42,7 @@ pub enum Expr {
 
 Finally we modify the grammar, adding a third alternative containing `!`
 which simply stores the `ErrorRecovery` value received from `!` in `errors` and
-returns an `Expr::Error`. The value of the error token will be a [`ParseError`
-value](https://docs.rs/lalrpop-util/0.12.1/lalrpop_util/enum.ParseError.html).
-You can find the full source in [calculator7].
+returns an `Expr::Error`. You can find the full source in [calculator7].
 
 ```lalrpop
 Term: Box<Expr> = {
@@ -83,9 +82,15 @@ fn calculator7() {
 }
 ```
 
-Error recovery can only handle errors reported at the parser level, not the
-lexer level.  This means that an "InvalidToken" error (or similar from a custom
-lexer) will not be recoverable.  In order to recover from lexer errors, you can
+When a [fallible action](007_fallible_actions.md) returns `Err`, the span of
+`!` includes the input consumed by that action. Recovery can unwind the parser
+stack, but changes the action made to your own data persist. For example, if
+an action adds a node to a shared syntax tree, validate the node before
+inserting it or remove the partial node before returning `Err`.
+
+Errors returned directly by the lexer bypass the grammar’s recovery rules.
+For example, the built-in lexer stops parsing when it returns an `InvalidToken`
+error. To recover from lexer errors, you can
 add an `Error` token to the lexer, and rather than returning a lexer error,
 return a valid `Error` token.  A worked example for [custom lexer]s is
 available in the book.  The same approach will work for the built in lexer as

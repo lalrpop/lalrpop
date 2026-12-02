@@ -110,6 +110,7 @@ lalrpop_mod_test!(non_hash_user_error);
 
 /// Test error recovery
 lalrpop_mod_test!(error_recovery);
+lalrpop_mod_test!(error_recovery_fallible);
 lalrpop_mod_test!(error_recovery_pull_182);
 lalrpop_mod_test!(error_recovery_issue_240);
 lalrpop_mod_test!(error_recovery_lalr_loop);
@@ -669,6 +670,147 @@ fn error_recovery_dont_panic_on_reduce_normal() {
     );
 
     assert_eq!(errors.len(), 1);
+}
+
+#[test]
+fn error_recovery_from_fallible_actions() {
+    use error_recovery_fallible::{ItemParser, ListParser, WrappedParser};
+    use util::tok::tokenize;
+
+    let mut errors = vec![];
+    assert_eq!(
+        ItemParser::new().parse(&mut errors, [(8, Tok::Plus, 9)]),
+        Ok(None)
+    );
+    assert_eq!(
+        errors,
+        [(
+            8,
+            ErrorRecovery {
+                error: ParseError::InvalidToken { location: 8 },
+                dropped_tokens: vec![],
+            },
+            9
+        )]
+    );
+    errors.clear();
+
+    let negative = ErrorRecovery {
+        error: ParseError::User { error: "negative" },
+        dropped_tokens: vec![],
+    };
+    assert_eq!(
+        ListParser::new().parse(&mut errors, tokenize("2, -3, 4, -5,")),
+        Ok(vec![Some(2), None, Some(4), None])
+    );
+    assert_eq!(
+        errors,
+        [(4, negative.clone(), 7), (14, negative.clone(), 17)]
+    );
+
+    errors.clear();
+    assert_eq!(
+        ItemParser::new().parse(&mut errors, tokenize("-3")),
+        Ok(None)
+    );
+    assert_eq!(errors, [(0, negative.clone(), 3)]);
+
+    errors.clear();
+    assert_eq!(
+        WrappedParser::new().parse(&mut errors, tokenize("(-3)")),
+        Ok(())
+    );
+    assert_eq!(
+        errors,
+        [(
+            0,
+            ErrorRecovery {
+                dropped_tokens: vec![(6, Tok::RParen, 7)],
+                ..negative
+            },
+            7
+        )]
+    );
+}
+
+#[test]
+fn error_recovery_from_an_empty_action_or_a_failing_recovery_action() {
+    use error_recovery_fallible::{EmptyParser, FailingRecoveryParser, NestedEmptyParser};
+    use util::tok::tokenize;
+
+    let mut errors = vec![];
+    assert_eq!(EmptyParser::new().parse(&mut errors, tokenize("")), Ok(()));
+    assert_eq!(
+        errors,
+        [(
+            0,
+            ErrorRecovery {
+                error: ParseError::User { error: "missing" },
+                dropped_tokens: vec![],
+            },
+            0
+        )]
+    );
+    errors.clear();
+    assert_eq!(
+        NestedEmptyParser::new().parse(&mut errors, tokenize("(,)")),
+        Ok(())
+    );
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].1.error, ParseError::User { error: "missing" });
+
+    assert_eq!(
+        FailingRecoveryParser::new().parse(&mut errors, tokenize("-3")),
+        Err(ParseError::User {
+            error: "recovery failed"
+        })
+    );
+}
+
+#[test]
+fn error_recovery_does_not_retry_before_an_input_shift() {
+    let mut errors = vec![];
+    let result = error_recovery_fallible::FailingAfterReductionParser::new()
+        .parse(&mut errors, util::tok::tokenize("-3"));
+
+    assert_eq!(
+        result,
+        Err(ParseError::User {
+            error: "recovery failed"
+        })
+    );
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].1.error, ParseError::User { error: "negative" });
+}
+
+#[test]
+fn error_recovery_from_an_action_reduced_on_the_error_token() {
+    let mut errors = vec![];
+    let result = error_recovery_fallible::DuringRecoveryParser::new()
+        .parse(&mut errors, util::tok::tokenize("(-3,)"));
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        errors,
+        [(
+            0,
+            ErrorRecovery {
+                error: ParseError::User { error: "negative" },
+                dropped_tokens: vec![(6, Tok::Comma, 7), (8, Tok::RParen, 9)],
+            },
+            9
+        )]
+    );
+}
+
+#[test]
+fn error_recovery_without_a_matching_rule_returns_the_action_error() {
+    let mut tokens = util::tok::tokenize("(-3,")
+        .into_iter()
+        .map(Ok)
+        .collect::<Vec<_>>();
+    tokens.push(Err("later lexer error"));
+    let result = error_recovery_fallible::StrictParser::new().parse(&mut vec![], tokens);
+    assert_eq!(result, Err(ParseError::User { error: "negative" }));
 }
 
 #[test]
