@@ -768,6 +768,22 @@ fn error_recovery_from_an_empty_action_or_a_failing_recovery_action() {
 }
 
 #[test]
+fn error_recovery_does_not_retry_before_an_input_shift() {
+    let mut errors = vec![];
+    let result = error_recovery_fallible::FailingAfterReductionParser::new()
+        .parse(&mut errors, util::tok::tokenize("-3"));
+
+    assert_eq!(
+        result,
+        Err(ParseError::User {
+            error: "recovery failed"
+        })
+    );
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].1.error, ParseError::User { error: "negative" });
+}
+
+#[test]
 fn error_recovery_from_an_action_reduced_on_the_error_token() {
     let mut errors = vec![];
     let result = error_recovery_fallible::DuringRecoveryParser::new()

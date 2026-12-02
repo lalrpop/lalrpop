@@ -184,13 +184,6 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         for param in &machine.fields {
             rust!(self.out, "{name}: {ty},", name = param.name, ty = param.ty,);
         }
-        if self.custom.recover_action_errors {
-            rust!(
-                self.out,
-                "{p}failed_span: Option<({loc_type}, {loc_type})>,",
-                p = self.prefix
-            );
-        }
         rust!(
             self.out,
             "{p}phantom: {phantom},",
@@ -371,13 +364,28 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         if self.custom.recover_action_errors {
             rust!(
                 self.out,
-                "fn take_failed_reduction_span(&mut self) -> Option<(Self::Location, Self::Location)> {{"
+                "fn reduce(&mut self, action: {state_type}, start_location: Option<&Self::Location>,"
             );
-            rust!(self.out, "self.{p}failed_span.take()", p = self.prefix);
+            rust!(
+                self.out,
+                "states: &mut alloc::vec::Vec<{state_type}>, symbols: &mut alloc::vec::Vec<{p}state_machine::SymbolTriple<Self>>,",
+                p = self.prefix
+            );
+            rust!(
+                self.out,
+                ") -> Option<{p}state_machine::ParseResult<Self>> {{",
+                p = self.prefix
+            );
+            rust!(
+                self.out,
+                "self.reduce_with_recovery(action, start_location, states, symbols, &mut None)"
+            );
             rust!(self.out, "}}");
             rust!(self.out, "");
+            rust!(self.out, "fn reduce_with_recovery(");
+        } else {
+            rust!(self.out, "fn reduce(");
         }
-        rust!(self.out, "fn reduce(");
         rust!(self.out, "&mut self,");
         rust!(self.out, "action: {state_type},", state_type = state_type);
         rust!(self.out, "start_location: Option<&Self::Location>,");
@@ -391,6 +399,13 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
             "symbols: &mut alloc::vec::Vec<{p}state_machine::SymbolTriple<Self>>,",
             p = self.prefix,
         );
+        if self.custom.recover_action_errors {
+            rust!(
+                self.out,
+                "failed: &mut Option<{p}state_machine::FailedReduction<Self::Location, Self::ReduceIndex>>,",
+                p = self.prefix
+            );
+        }
         rust!(
             self.out,
             ") -> Option<{p}state_machine::ParseResult<Self>> {{",
@@ -405,12 +420,11 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         rust!(self.out, "states,");
         rust!(self.out, "symbols,");
         if self.custom.recover_action_errors {
-            rust!(self.out, "&mut self.{p}failed_span,", p = self.prefix);
+            rust!(self.out, "failed,");
         }
         rust!(self.out, "{},", phantom_data_expr);
         rust!(self.out, ")");
         rust!(self.out, "}}");
-
         rust!(self.out, "");
         rust!(
             self.out,
@@ -741,9 +755,6 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         for Parameter { name, .. } in &self.grammar.parameters {
             rust!(self.out, "{},", name);
         }
-        if self.custom.recover_action_errors {
-            rust!(self.out, "{p}failed_span: None,", p = self.prefix);
-        }
         rust!(
             self.out,
             "{p}phantom: {phantom},",
@@ -945,8 +956,9 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         ];
         if self.custom.recover_action_errors {
             parameters.push(format!(
-                "{}failed_span: &mut Option<({loc_type}, {loc_type})>",
-                self.prefix
+                "{p}failed: &mut Option<{p}state_machine::FailedReduction<{loc_type}, {index}>>",
+                p = self.prefix,
+                index = self.custom.state_type
             ));
         }
         parameters.push(format!("_: {}", self.phantom_data_type()));
@@ -1164,9 +1176,22 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
             rust!(self.out, "Ok(v) => v,");
             if self.custom.recover_action_errors {
                 rust!(self.out, "Err(e) => {{");
+                let len = production.symbols.len();
+                let empty_reduction = if len == 0 {
+                    format!("Some({}action)", self.prefix)
+                } else {
+                    // The action took ownership of these RHS symbols before it ran.
+                    // Remove their states too, without pushing a nonterminal.
+                    rust!(
+                        self.out,
+                        "{p}states.truncate({p}states.len() - {len});",
+                        p = self.prefix
+                    );
+                    "None".to_string()
+                };
                 rust!(
                     self.out,
-                    "*{p}failed_span = Some(({p}start, {p}end));",
+                    "*{p}failed = Some({p}state_machine::FailedReduction {{ start: {p}start, end: {p}end, empty_reduction: {empty_reduction} }});",
                     p = self.prefix
                 );
                 rust!(self.out, "return Some(Err(e));");

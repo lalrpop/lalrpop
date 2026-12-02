@@ -40,6 +40,15 @@ pub FailingRecovery: () = {
     ! =>? Err(ParseError::User { error: "recovery failed" }),
 };
 
+pub FailingAfterReduction: () = {
+    Checked => (),
+    Record =>? if errors.len() == 1 {
+        Err(ParseError::User { error: "recovery failed" })
+    } else {
+        Ok(())
+    },
+};
+
 pub Empty: () = {
     Missing,
     Record,

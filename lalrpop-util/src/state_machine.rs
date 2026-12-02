@@ -55,7 +55,7 @@ pub trait ParserDefinition: Sized {
     type Action: ParserAction<Self>;
 
     /// Identifies a reduction.
-    type ReduceIndex: Copy + Clone + Debug;
+    type ReduceIndex: Copy + Clone + Debug + PartialEq;
 
     /// Identifies a nonterminal.
     type NonterminalIndex: Copy + Clone + Debug;
@@ -150,10 +150,17 @@ pub trait ParserDefinition: Sized {
         symbols: &mut Vec<SymbolTriple<Self>>,
     ) -> Option<ParseResult<Self>>;
 
-    /// If a fallible action consumed its symbols before failing, return their
-    /// span so the driver can unwind the corresponding states and recover.
-    fn take_failed_reduction_span(&mut self) -> Option<(Self::Location, Self::Location)> {
-        None
+    /// Reduce and report the input consumed by a failed action. Older generated
+    /// parsers implement only `reduce`; their action errors remain terminal.
+    fn reduce_with_recovery(
+        &mut self,
+        reduce_index: Self::ReduceIndex,
+        start_location: Option<&Self::Location>,
+        states: &mut Vec<Self::StateIndex>,
+        symbols: &mut Vec<SymbolTriple<Self>>,
+        _failed: &mut Option<FailedReduction<Self::Location, Self::ReduceIndex>>,
+    ) -> Option<ParseResult<Self>> {
+        self.reduce(reduce_index, start_location, states, symbols)
     }
 
     /// Returns information about how many states will be popped
@@ -167,11 +174,6 @@ pub trait ParserAction<D: ParserDefinition>: Copy + Clone + Debug {
     fn as_reduce(self) -> Option<D::ReduceIndex>;
     fn is_shift(self) -> bool;
     fn is_reduce(self) -> bool;
-    /// Whether this would re-run the given reduction. Used when recovering
-    /// from a failed empty production, whose state is still on the stack.
-    fn is_reduction_of(self, _index: D::ReduceIndex) -> bool {
-        false
-    }
     fn is_error(self) -> bool;
 }
 
@@ -204,6 +206,19 @@ pub type TokenTriple<D> = (Location<D>, Token<D>, Location<D>);
 pub type SymbolTriple<D> = (Location<D>, Symbol<D>, Location<D>);
 pub type ErrorRecovery<D> = crate::ErrorRecovery<Location<D>, Token<D>, Error<D>>;
 
+/// The input consumed by a failed reduction. For an empty production the
+/// stack is unchanged, so recovery must avoid running that reduction again.
+pub struct FailedReduction<L, R> {
+    pub start: L,
+    pub end: L,
+    pub empty_reduction: Option<R>,
+}
+
+struct ActionError<D: ParserDefinition> {
+    error: ParseError<D>,
+    failed: Option<FailedReduction<D::Location, D::ReduceIndex>>,
+}
+
 pub struct Parser<D, I>
 where
     D: ParserDefinition,
@@ -214,7 +229,9 @@ where
     states: Vec<D::StateIndex>,
     symbols: Vec<SymbolTriple<D>>,
     last_location: D::Location,
-    recovering: bool,
+    // A real input shift allows recovery again. Reductions alone can revisit
+    // the same state and repeat a failing action that handled `!`.
+    error_shifted_since_input: bool,
 }
 
 enum NextToken<D: ParserDefinition> {
@@ -237,7 +254,7 @@ where
             states: vec![start_state],
             symbols: vec![],
             last_location,
-            recovering: false,
+            error_shifted_since_input: false,
         }
         .parse()
     }
@@ -273,7 +290,7 @@ where
                     let symbol = self.definition.token_to_symbol(token_index, lookahead.1);
                     self.states.push(target_state);
                     self.symbols.push((lookahead.0, symbol, lookahead.2));
-                    self.recovering = false;
+                    self.error_shifted_since_input = false;
                     continue 'shift;
                 } else if let Some(reduce_index) = action.as_reduce() {
                     debug!("\\ reduce to: {:?}", reduce_index);
@@ -282,7 +299,7 @@ where
                         Some(Ok(_)) => {
                             return Err(crate::ParseError::ExtraToken { token: lookahead });
                         }
-                        Some(Err(error)) => Some((reduce_index, error)),
+                        Some(Err(error)) => Some(error),
                     }
                 } else {
                     None
@@ -309,7 +326,7 @@ where
                 match self.reduce(reduce_index, None) {
                     None => continue,
                     Some(Ok(value)) => return Ok(value),
-                    Some(Err(error)) => Some((reduce_index, error)),
+                    Some(Err(error)) => Some(error),
                 }
             } else {
                 None
@@ -326,64 +343,63 @@ where
         &mut self,
         mut opt_lookahead: Option<TokenTriple<D>>,
         mut opt_token_index: Option<D::TokenIndex>,
-        action_error: Option<(D::ReduceIndex, ParseError<D>)>,
+        action_error: Option<ActionError<D>>,
     ) -> NextToken<D> {
         debug!(
             "\\+ error_recovery(opt_lookahead={:?}, opt_token_index={:?})",
             opt_lookahead, opt_token_index,
         );
 
-        let (mut error, mut failed_span, mut failed_empty) =
-            if let Some((index, error)) = action_error {
-                let Some((start, end, empty)) = self.unwind_failed_reduction() else {
-                    return NextToken::Done(Err(error));
-                };
-                (error, Some((start, end)), empty.then_some(index))
-            } else {
-                if !self.definition.uses_error_recovery() {
-                    return NextToken::Done(Err(
-                        self.unrecognized_token_error(opt_lookahead, &self.states)
-                    ));
-                }
-                (
-                    self.unrecognized_token_error(opt_lookahead.clone(), &self.states),
-                    None,
-                    None,
-                )
-            };
+        if !self.definition.uses_error_recovery() {
+            return NextToken::Done(Err(match action_error {
+                Some(action) => action.error,
+                None => self.unrecognized_token_error(opt_lookahead, &self.states),
+            }));
+        }
 
+        let (mut error, mut failed) = match action_error {
+            Some(ActionError {
+                error,
+                failed: Some(failed),
+            }) => (error, Some(failed)),
+            Some(action) => return NextToken::Done(Err(action.error)),
+            None => (
+                self.unrecognized_token_error(opt_lookahead.clone(), &self.states),
+                None,
+            ),
+        };
+        let mut failed_empty = failed.as_ref().and_then(|f| f.empty_reduction);
         let mut dropped_tokens = vec![];
 
         // We are going to insert ERROR into the lookahead. So, first,
-        // perform all reductions from current state triggered by having
-        // ERROR in the lookahead.
+        // perform all reductions from the current state triggered by having
+        // ERROR in the lookahead. These actions run before we shift `!`, and
+        // can themselves fail and recover at an enclosing rule.
         let mut recovery_depth = self.states.len();
         loop {
             let state = self.top_state();
             let action = self.definition.error_action(state);
-            if failed_empty
-                .take()
-                .is_some_and(|index| action.is_reduction_of(index))
-            {
-                break;
-            }
             if let Some(reduce_index) = action.as_reduce() {
+                if failed_empty.take() == Some(reduce_index) {
+                    break;
+                }
                 debug!("\\\\ reducing: {:?}", reduce_index);
 
                 match self.reduce(reduce_index, opt_lookahead.as_ref().map(|l| &l.0)) {
                     None => continue,
                     Some(Ok(value)) => return NextToken::Done(Ok(value)),
                     Some(Err(action_error)) => {
-                        let Some((start, end, empty)) = self.unwind_failed_reduction() else {
-                            return NextToken::Done(Err(action_error));
+                        let Some(reduction) = action_error.failed else {
+                            return NextToken::Done(Err(action_error.error));
                         };
-                        if let Some((left, _)) = &mut failed_span {
-                            if !empty {
-                                *left = start;
+                        failed_empty = reduction.empty_reduction;
+                        if let Some(first) = &mut failed {
+                            if failed_empty.is_none() {
+                                first.start = reduction.start;
                             }
                         } else {
-                            error = action_error;
-                            failed_span = Some((start, end));
+                            error = action_error.error;
+                            failed = Some(reduction);
                         }
                         // A sequence of empty productions can return to the same
                         // stack. Search for an outer recovery point before retrying it.
@@ -391,7 +407,6 @@ where
                             break;
                         }
                         recovery_depth = self.states.len();
-                        failed_empty = empty.then_some(reduce_index);
                     }
                 }
             } else {
@@ -400,6 +415,17 @@ where
         }
 
         // Now try to find the recovery state.
+        // The stack stays fixed while we discard lookahead. If no state can
+        // shift `!`, reading more input cannot recover this action error.
+        if failed.is_some()
+            && !self
+                .states
+                .iter()
+                .any(|&s| self.definition.error_action(s).is_shift())
+        {
+            return NextToken::Done(Err(error));
+        }
+
         let states_len = self.states.len();
         let top = 'find_state: loop {
             // Go backwards through the states...
@@ -409,7 +435,6 @@ where
                 self.states,
             );
 
-            let mut can_shift_error = false;
             for top in (0..states_len).rev() {
                 let state = self.states[top];
                 debug!("\\\\\\ top = {:?}, state = {:?}", top, state);
@@ -418,7 +443,6 @@ where
                 let action = self.definition.error_action(state);
                 debug!("\\\\\\ action = {:?}", action);
                 if let Some(error_state) = action.as_shift() {
-                    can_shift_error = true;
                     // If action is a shift that takes us into `error_state`,
                     // and `error_state` can accept this lookahead, we are done.
                     if self.accepts(error_state, &self.states[..=top], opt_token_index) {
@@ -429,10 +453,6 @@ where
                     // ...else, if action is error or reduce, go to next state.
                     continue;
                 }
-            }
-
-            if failed_span.is_some() && !can_shift_error {
-                return NextToken::Done(Err(error));
             }
 
             // Otherwise, if we couldn't find a state that would --
@@ -504,8 +524,8 @@ where
 
         let start = if let Some(popped_sym) = self.symbols.get(top) {
             popped_sym.0.clone()
-        } else if let Some((start, _)) = &failed_span {
-            start.clone()
+        } else if let Some(reduction) = &failed {
+            reduction.start.clone()
         } else if let Some(dropped_token) = dropped_tokens.first() {
             dropped_token.0.clone()
         } else if top > 0 {
@@ -543,8 +563,8 @@ where
 
         let end = if let Some(dropped_token) = dropped_tokens.last() {
             dropped_token.2.clone()
-        } else if let Some((_, end)) = failed_span {
-            end
+        } else if let Some(reduction) = failed {
+            reduction.end
         } else if states_len - 1 > top {
             self.symbols.last().unwrap().2.clone()
         } else if let Some(lookahead) = opt_lookahead.as_ref() {
@@ -565,7 +585,7 @@ where
             dropped_tokens,
         });
         self.symbols.push((start, recovery, end));
-        self.recovering = true;
+        self.error_shifted_since_input = true;
 
         match (opt_lookahead, opt_token_index) {
             (Some(l), Some(i)) => NextToken::FoundToken(l, i),
@@ -650,22 +670,23 @@ where
         &mut self,
         action: D::ReduceIndex,
         lookahead_start: Option<&D::Location>,
-    ) -> Option<ParseResult<D>> {
-        self.definition
-            .reduce(action, lookahead_start, &mut self.states, &mut self.symbols)
-    }
-
-    fn unwind_failed_reduction(&mut self) -> Option<(D::Location, D::Location, bool)> {
-        let (start, end) = self.definition.take_failed_reduction_span()?;
-        // Retrying a failed recovery before consuming another token could
-        // repeat the same action indefinitely.
-        if self.recovering {
-            return None;
-        }
-        let remaining_states = self.symbols.len() + 1;
-        let empty = self.states.len() == remaining_states;
-        self.states.truncate(remaining_states);
-        Some((start, end, empty))
+    ) -> Option<Result<D::Success, ActionError<D>>> {
+        let mut failed = None;
+        let result = self.definition.reduce_with_recovery(
+            action,
+            lookahead_start,
+            &mut self.states,
+            &mut self.symbols,
+            &mut failed,
+        )?;
+        Some(result.map_err(|error| ActionError {
+            error,
+            failed: if self.error_shifted_since_input {
+                None
+            } else {
+                failed
+            },
+        }))
     }
 
     fn unrecognized_token_error(
@@ -726,10 +747,6 @@ macro_rules! integral_indices {
 
             fn is_shift(self) -> bool {
                 self > 0
-            }
-
-            fn is_reduction_of(self, index: D::ReduceIndex) -> bool {
-                <Self as ParserAction<D>>::as_reduce(self) == Some(index)
             }
 
             fn is_reduce(self) -> bool {
