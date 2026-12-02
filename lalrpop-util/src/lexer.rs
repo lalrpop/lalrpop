@@ -169,12 +169,28 @@ mod tests {
         // A regex that matches the empty string must not be yielded as a token.
         // Otherwise `r"a*"*` in a grammar loops forever on input that matches
         // nothing (https://github.com/lalrpop/lalrpop/issues/491).
+        // These assertions fail immediately on the unfixed lexer; the parser
+        // test must not call parse() on the same inputs, because that hangs.
         let builder = MatcherBuilder::new([("a*", false), ("b", false)]).unwrap();
+
         let mut matcher = builder.matcher::<&str>("c");
-        let first = matcher.next();
         assert!(
-            matches!(first, Some(Err(ParseError::InvalidToken { location: 0 }))),
-            "zero-length token must be rejected, got {first:?}"
+            matches!(
+                matcher.next(),
+                Some(Err(ParseError::InvalidToken { location: 0 }))
+            ),
+            "zero-length token must be rejected"
+        );
+
+        // "aa" is a real `a*` token; "c" then has no positive-length match.
+        let mut matcher = builder.matcher::<&str>("aac");
+        assert_eq!(matcher.next().unwrap().unwrap(), (0, Token(0, "aa"), 2));
+        assert!(
+            matches!(
+                matcher.next(),
+                Some(Err(ParseError::InvalidToken { location: 2 }))
+            ),
+            "remainder must be rejected instead of another empty token"
         );
 
         let mut matcher = builder.matcher::<&str>("aaab");

@@ -1257,22 +1257,12 @@ fn test_zero_length_match() {
 
 #[test]
 fn test_issue_491_nullable_token_does_not_loop() {
-    // Valid inputs still parse: the `*` may be empty, or `a*` may match text.
+    // Only inputs that already return on an unfixed lexer. Invalid input
+    // loops in the parser if a zero-length token is emitted again, so those
+    // cases live in the lalrpop-util lexer tests.
     assert_eq!(issue_491::FooParser::new().parse("b").unwrap(), ());
     assert_eq!(issue_491::FooParser::new().parse("aaab").unwrap(), ());
     assert_eq!(issue_491::FooParser::new().parse("a b").unwrap(), ());
-
-    // Invalid input must fail instead of shifting empty `a*` tokens forever.
-    let res = issue_491::FooParser::new().parse("c");
-    assert!(
-        matches!(res, Err(ParseError::InvalidToken { location: 0 })),
-        "got {res:?}"
-    );
-    let res = issue_491::FooParser::new().parse("aac");
-    assert!(
-        matches!(res, Err(ParseError::InvalidToken { location: 2 })),
-        "got {res:?}"
-    );
 }
 
 #[test]
