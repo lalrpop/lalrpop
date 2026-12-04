@@ -169,8 +169,8 @@ mod tests {
         // A regex that matches the empty string must not be yielded as a token.
         // Otherwise `r"a*"*` in a grammar loops forever on input that matches
         // nothing (https://github.com/lalrpop/lalrpop/issues/491).
-        // These assertions fail immediately on the unfixed lexer; the parser
-        // test must not call parse() on the same inputs, because that hangs.
+        // Stepping the lexer directly via `next()` also fails fast on a
+        // regression instead of looping inside a parser.
         let builder = MatcherBuilder::new([("a*", false), ("b", false)]).unwrap();
 
         let mut matcher = builder.matcher::<&str>("c");
