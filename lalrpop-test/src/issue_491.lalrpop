@@ -1,0 +1,7 @@
+grammar;
+
+// A nullable token under `*` used to make the parser loop forever on
+// input that matches no positive-length pattern. See issue #491.
+pub Foo: () = {
+    r"a*"* "b" => (),
+};
