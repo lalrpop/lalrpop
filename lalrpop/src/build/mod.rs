@@ -156,7 +156,14 @@ fn process_file_into(
     report_file: &Path,
 ) -> io::Result<()> {
     session.emit_rerun_directive(lalrpop_file);
-    if session.force_build || needs_rebuild(lalrpop_file, rs_file, &session.features)? {
+    if session.force_build
+        || needs_rebuild(
+            lalrpop_file,
+            rs_file,
+            &session.features,
+            &options_to_string(&session),
+        )?
+    {
         log!(
             session,
             Informative,
@@ -190,6 +197,7 @@ fn process_file_into(
             writeln!(output_file, "{LALRPOP_VERSION_HEADER}")?;
             writeln!(output_file, "{}", hash_file(lalrpop_file)?)?;
             writeln!(output_file, "{}", features_to_string(&session.features))?;
+            writeln!(output_file, "{}", options_to_string(&session))?;
             output_file.write_all(&buffer)?;
         }
     }
@@ -213,28 +221,46 @@ fn needs_rebuild(
     lalrpop_file: &Path,
     rs_file: &Path,
     features: &Option<BTreeSet<String>>,
+    options: &str,
 ) -> io::Result<bool> {
     match fs::File::open(rs_file) {
         Ok(rs_file) => {
             let mut version_str = String::new();
             let mut hash_str = String::new();
             let mut feat_str = String::new();
+            let mut options_str = String::new();
 
             let mut f = io::BufReader::new(rs_file);
 
             f.read_line(&mut version_str)?;
             f.read_line(&mut hash_str)?;
             f.read_line(&mut feat_str)?;
+            f.read_line(&mut options_str)?;
 
             Ok(hash_str.trim() != hash_file(lalrpop_file)?
                 || version_str.trim() != LALRPOP_VERSION_HEADER
-                || feat_str.trim() != features_to_string(features).trim())
+                || feat_str.trim() != features_to_string(features).trim()
+                || options_str.trim() != options.trim())
         }
         Err(e) => match e.kind() {
             io::ErrorKind::NotFound => Ok(true),
             _ => Err(e),
         },
     }
+}
+
+/// The Configuration options that change the generated code (or whether a
+/// report is emitted). Like the feature set, changing any of these must
+/// trigger a rebuild even when the grammar file itself is unchanged.
+fn options_to_string(session: &Session) -> String {
+    format!(
+        "// options: emit_comments={},emit_whitespace={},emit_report={},macro_recursion_limit={},unit_test={}",
+        session.emit_comments,
+        session.emit_whitespace,
+        session.emit_report,
+        session.macro_recursion_limit,
+        session.unit_test,
+    )
 }
 
 fn features_to_string(features: &Option<BTreeSet<String>>) -> String {
