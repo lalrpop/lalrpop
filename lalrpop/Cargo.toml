@@ -33,7 +33,7 @@ sha3 = { version = "0.12", default-features = false }
 string_cache = { version = "0.11", default-features = false }
 term = { version = "1.0", default-features = false }
 unicode-xid = { version = "0.2", default-features = false }
-walkdir = "2.4.0"
+walkdir = "3"
 
 # This dependency is only needed for binary builds, if you use LALRPOP as
 # library, disable it in your project by setting default-features = false.
