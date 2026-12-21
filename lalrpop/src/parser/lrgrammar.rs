@@ -1,5 +1,5 @@
 // auto-generated: "lalrpop 0.23.2"
-// sha3: 5e8ffc3aef6c16a84fdea60b91ebe93a2cba830360325338d8aebb2427f18259
+// hash: ed86f1510965c36cea2e4cfc7cb9f51e
 // features: 
 use string_cache::DefaultAtom as Atom;
 use crate::grammar::parse_tree::*;
