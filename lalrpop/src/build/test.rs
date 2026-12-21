@@ -16,6 +16,13 @@ fn test_features_to_string() {
 }
 
 #[test]
+fn test_fnv1a() {
+    assert_eq!(fnv1a(b""), 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d);
+    assert_eq!(fnv1a(b"a"), 0xd228_cb69_6f1a_8caf_7891_2b70_4e4a_8964);
+    assert_eq!(fnv1a(b"foobar"), 0x343e_1662_793c_64bf_6f0d_3597_ba44_6f18);
+}
+
+#[test]
 fn test_needs_rebuild() {
     let mut lalrpop_file = NamedTempFile::new().unwrap();
 
@@ -59,4 +66,7 @@ fn test_needs_rebuild() {
     assert!(!needs_rebuild(lalrpop_file.path(), rs_file3.path(), &feats).unwrap());
     assert!(needs_rebuild(lalrpop_file.path(), rs_file3.path(), &None).unwrap());
     assert!(needs_rebuild(lalrpop_file.path(), rs_file3.path(), &feats2).unwrap());
+
+    writeln!(lalrpop_file, "An added line").unwrap();
+    assert!(needs_rebuild(lalrpop_file.path(), rs_file2.path(), &None).unwrap());
 }

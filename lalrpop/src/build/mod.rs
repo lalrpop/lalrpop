@@ -15,13 +15,12 @@ use crate::tls::Tls;
 use crate::tok;
 use crate::util::Sep;
 use itertools::Itertools;
-use sha3::{Digest, Sha3_256};
 use walkdir::WalkDir;
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -42,16 +41,17 @@ const LALRPOP_VERSION_HEADER: &str = concat!(
 );
 
 fn hash_file(file: &Path) -> io::Result<String> {
-    let mut file = fs::File::open(file)?;
-    let mut file_bytes = Vec::new();
-    file.read_to_end(&mut file_bytes).unwrap();
+    Ok(format!("// hash: {:032x}", fnv1a(&fs::read(file)?)))
+}
 
-    let mut sha3 = Sha3_256::new();
-    sha3.update(&file_bytes);
+/// 128-bit FNV-1a (RFC 9923).
+fn fnv1a(bytes: &[u8]) -> u128 {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0100_0000_0000_0000_0000_013b;
 
-    let output = sha3.finalize();
-
-    Ok(format!("// sha3: {:02x}", output.iter().format("")))
+    bytes.iter().fold(OFFSET_BASIS, |hash, &byte| {
+        (hash ^ u128::from(byte)).wrapping_mul(PRIME)
+    })
 }
 
 pub fn process_dir<P: AsRef<Path>>(session: Rc<Session>, root_dir: P) -> io::Result<()> {
