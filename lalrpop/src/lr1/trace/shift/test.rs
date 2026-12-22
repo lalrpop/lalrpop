@@ -2,6 +2,7 @@ use crate::grammar::repr::*;
 use crate::lr1::build_states;
 use crate::lr1::core::*;
 use crate::lr1::first::FirstSets;
+use crate::lr1::state_graph::StateGraph;
 use crate::lr1::tls::Lr1Tls;
 use crate::test_util::{expect_debug, normalized_grammar};
 use crate::tls::Tls;
@@ -46,7 +47,8 @@ pub Ty: () = {
     assert!(conflict.production.symbols.len() == 3);
     let item = Item::lr0(conflict.production, 1);
     println!("item={item:?}");
-    let tracer = Tracer::new(&first_sets, &err.states);
+    let state_graph = StateGraph::new(&err.states);
+    let tracer = Tracer::new(&first_sets, &err.states, &state_graph);
     let graph = tracer.backtrace_shift(conflict.state, item);
     expect_debug(
         &graph,

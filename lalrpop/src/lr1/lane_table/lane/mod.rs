@@ -1,19 +1,89 @@
 //! Code to trace out a single lane, collecting information into the
 //! lane table as we go.
 
-use crate::collections::Set;
 use crate::grammar::repr::*;
 use crate::lr1::core::*;
 use crate::lr1::first::FirstSets;
 use crate::lr1::lookahead::*;
 use crate::lr1::state_graph::StateGraph;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::table::{ConflictIndex, LaneTable};
+
+/// The steps already taken while tracing one conflict. The sets are never
+/// iterated, so their order does not affect the output.
+#[derive(Default)]
+struct Visited<'grammar> {
+    /// Items with `index > 0`. Productions are compared by address, because
+    /// comparing their contents is slow and each one is allocated only once.
+    shifted: HashSet<(StateIndex, *const Production, usize)>,
+
+    /// Items with `index == 0`. Undoing an epsilon move depends only on the
+    /// state and the nonterminal, so all the productions of a nonterminal
+    /// share one entry.
+    epsilon: HashSet<(StateIndex, &'grammar NonterminalString)>,
+}
+
+impl<'grammar> Visited<'grammar> {
+    /// Returns true if this step was not taken before.
+    fn insert(&mut self, state: StateIndex, item: Lr0Item<'grammar>) -> bool {
+        if item.index > 0 {
+            self.shifted
+                .insert((state, std::ptr::from_ref(item.production), item.index))
+        } else {
+            self.epsilon.insert((state, &item.production.nonterminal))
+        }
+    }
+}
+
+/// Remembers what undoing the epsilon moves to a nonterminal leads to in each
+/// state. The items of a state never change, so this can be shared by all the
+/// traces over the same states, even if states are added in between. The map
+/// is never iterated, so its order does not affect the output.
+#[derive(Default)]
+pub struct EpsilonMoves<'grammar> {
+    map: HashMap<(StateIndex, &'grammar NonterminalString), Rc<EpsilonMove<'grammar>>>,
+}
+
+/// Summarizes all the items `Y = ...p (*) X ...s` of a state, for some `X`.
+struct EpsilonMove<'grammar> {
+    /// The union of `FIRST(...s)` for all the items, without EOF.
+    lookahead: TokenSet,
+
+    /// The items where `...s` may derive epsilon.
+    transparent_items: Vec<Lr0Item<'grammar>>,
+}
+
+impl<'grammar> EpsilonMove<'grammar> {
+    fn new<L: Lookahead>(
+        state: &State<'grammar, L>,
+        nonterminal: &NonterminalString,
+        first_sets: &FirstSets,
+    ) -> Self {
+        let mut lookahead = TokenSet::new();
+        let mut transparent_items = vec![];
+        for item in &state.items.vec {
+            if item.can_shift_nonterminal(nonterminal) {
+                let mut first = first_sets.first0(item.symbol_sets().suffix);
+                if first.take_eof() {
+                    transparent_items.push(item.to_lr0());
+                }
+                lookahead.union_with(&first);
+            }
+        }
+        EpsilonMove {
+            lookahead,
+            transparent_items,
+        }
+    }
+}
 
 pub struct LaneTracer<'trace, 'grammar, L: Lookahead> {
     states: &'trace [State<'grammar, L>],
     first_sets: &'trace FirstSets,
     state_graph: &'trace StateGraph,
+    epsilon_moves: &'trace mut EpsilonMoves<'grammar>,
     table: LaneTable<'grammar>,
     start_nt: NonterminalString,
 }
@@ -25,12 +95,14 @@ impl<'trace, 'grammar, L: Lookahead> LaneTracer<'trace, 'grammar, L> {
         states: &'trace [State<'grammar, L>],
         first_sets: &'trace FirstSets,
         state_graph: &'trace StateGraph,
+        epsilon_moves: &'trace mut EpsilonMoves<'grammar>,
         conflicts: usize,
     ) -> Self {
         LaneTracer {
             states,
             first_sets,
             state_graph,
+            epsilon_moves,
             start_nt,
             table: LaneTable::new(grammar, conflicts),
         }
@@ -46,7 +118,7 @@ impl<'trace, 'grammar, L: Lookahead> LaneTracer<'trace, 'grammar, L> {
         conflict: ConflictIndex,
         action: Action<'grammar>,
     ) {
-        let mut visited_set = Set::default();
+        let mut visited = Visited::default();
 
         // if the conflict item is a "shift" item, then the context
         // is always the terminal to shift (and conflicts only arise
@@ -61,7 +133,7 @@ impl<'trace, 'grammar, L: Lookahead> LaneTracer<'trace, 'grammar, L> {
             Action::Reduce(prod) => {
                 let item = Item::lr0(prod, prod.symbols.len());
                 self.table.add_lookahead(state, conflict, &TokenSet::new());
-                self.continue_trace(state, conflict, item, &mut visited_set);
+                self.continue_trace(state, conflict, item, &mut visited);
             }
         }
     }
@@ -71,10 +143,10 @@ impl<'trace, 'grammar, L: Lookahead> LaneTracer<'trace, 'grammar, L> {
         state: StateIndex,
         conflict: ConflictIndex,
         item: Lr0Item<'grammar>,
-        visited: &mut Set<(StateIndex, Lr0Item<'grammar>)>,
+        visited: &mut Visited<'grammar>,
     ) {
         debug!("continue_trace:  state={:?}, index={:?}", state, item.index);
-        if !visited.insert((state, item)) {
+        if !visited.insert(state, item) {
             return;
         }
 
@@ -123,7 +195,6 @@ impl<'trace, 'grammar, L: Lookahead> LaneTracer<'trace, 'grammar, L> {
         // `conflict`. If `...s` may derive epsilon, though, we
         // have to recurse and search with the previous item.
 
-        let state_items = &self.states[state.0].items.vec;
         let nonterminal = &item.production.nonterminal;
         if *nonterminal == self.start_nt {
             // as a special case, if the `X` above is the special, synthetic
@@ -133,19 +204,21 @@ impl<'trace, 'grammar, L: Lookahead> LaneTracer<'trace, 'grammar, L> {
 
         // NB: Under the normal LR terms, the start nonterminal will
         // only have one production like `X' = X`, in which case this
-        // loop is useless, but sometimes in tests we don't observe
+        // step is useless, but sometimes in tests we don't observe
         // that restriction, so do it anyway.
-        for pred_item in state_items
-            .iter()
-            .filter(|i| i.can_shift_nonterminal(nonterminal))
-        {
-            let symbol_sets = pred_item.symbol_sets();
-            let mut first = self.first_sets.first0(symbol_sets.suffix);
-            let derives_epsilon = first.take_eof();
-            self.table.add_lookahead(state, conflict, &first);
-            if derives_epsilon {
-                self.continue_trace(state, conflict, pred_item.to_lr0(), visited);
-            }
+        let epsilon_move = self
+            .epsilon_moves
+            .map
+            .entry((state, nonterminal))
+            .or_insert_with(|| {
+                let state = &self.states[state.0];
+                Rc::new(EpsilonMove::new(state, nonterminal, self.first_sets))
+            })
+            .clone();
+        self.table
+            .add_lookahead(state, conflict, &epsilon_move.lookahead);
+        for &pred_item in &epsilon_move.transparent_items {
+            self.continue_trace(state, conflict, pred_item, visited);
         }
     }
 }

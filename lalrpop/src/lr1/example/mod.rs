@@ -52,7 +52,7 @@ pub struct Example {
     pub reductions: Vec<Reduction>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExampleSymbol {
     Symbol(Symbol),
     Epsilon,

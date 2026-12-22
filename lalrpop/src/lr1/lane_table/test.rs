@@ -151,12 +151,14 @@ fn build_table<'grammar>(
     println!("conflicting_items={conflicting_items:#?}");
     let first_sets = FirstSets::new(grammar);
     let state_graph = StateGraph::new(&lr0_err.states);
+    let mut epsilon_moves = EpsilonMoves::default();
     let mut tracer = LaneTracer::new(
         grammar,
         nt("G"),
         &lr0_err.states,
         &first_sets,
         &state_graph,
+        &mut epsilon_moves,
         conflicting_items.len(),
     );
     for (i, conflicting_item) in conflicting_items.iter().enumerate() {
