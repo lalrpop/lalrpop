@@ -194,12 +194,8 @@ impl MacroExpander {
             );
         }
 
-        let args: HashMap<NonterminalString, SymbolKind> = mdef
-            .args
-            .iter()
-            .cloned()
-            .zip(msym.args.into_iter().map(|s| s.kind))
-            .collect();
+        let args: HashMap<NonterminalString, Symbol> =
+            mdef.args.iter().cloned().zip(msym.args).collect();
 
         let type_decl = mdef
             .type_decl
@@ -213,9 +209,25 @@ impl MacroExpander {
             if !self.evaluate_cond(&args, &alternative.condition)? {
                 continue;
             }
+            let expr = self.macro_expand_expr_symbol(&args, &alternative.expr);
+
+            // Check this before lowering, while we still have the spans from the
+            // macro definition: those in `expr` can come from different places.
+            if let (
+                Some(ActionKind::User(action) | ActionKind::Fallible(action)),
+                Symbols::Anon(symbols),
+            ) = (&alternative.action, norm_util::analyze_expr(&expr))
+            {
+                let spans: Vec<_> = symbols
+                    .iter()
+                    .map(|&(index, _)| alternative.expr.symbols[index].span)
+                    .collect();
+                norm_util::check_anon_sources(action, &spans)?;
+            }
+
             alternatives.push(Alternative {
                 span,
-                expr: self.macro_expand_expr_symbol(&args, &alternative.expr),
+                expr,
                 condition: None,
                 action: alternative.action.clone(),
                 attributes: alternative.attributes.clone(),
@@ -235,7 +247,7 @@ impl MacroExpander {
 
     fn macro_expand_type_refs(
         &self,
-        args: &HashMap<NonterminalString, SymbolKind>,
+        args: &HashMap<NonterminalString, Symbol>,
         type_refs: &[TypeRef],
     ) -> Vec<TypeRef> {
         type_refs
@@ -246,7 +258,7 @@ impl MacroExpander {
 
     fn macro_expand_type_ref(
         &self,
-        args: &HashMap<NonterminalString, SymbolKind>,
+        args: &HashMap<NonterminalString, Symbol>,
         type_ref: &TypeRef,
     ) -> TypeRef {
         match *type_ref {
@@ -273,7 +285,7 @@ impl MacroExpander {
                 referent: Box::new(self.macro_expand_type_ref(args, referent)),
             },
             TypeRef::Id(ref id) => match args.get(&NonterminalString(id.clone())) {
-                Some(sym) => TypeRef::OfSymbol(sym.clone()),
+                Some(sym) => TypeRef::OfSymbol(sym.kind.clone()),
                 None => TypeRef::Nominal {
                     path: Path::from_id(id.clone()),
                     types: vec![],
@@ -304,11 +316,11 @@ impl MacroExpander {
 
     fn evaluate_cond(
         &self,
-        args: &HashMap<NonterminalString, SymbolKind>,
+        args: &HashMap<NonterminalString, Symbol>,
         opt_cond: &Option<Condition>,
     ) -> NormResult<bool> {
         if let Some(ref c) = *opt_cond {
-            match args[&c.lhs] {
+            match args[&c.lhs].kind {
                 SymbolKind::Terminal(TerminalString::Literal(TerminalLiteral::Quoted(ref lhs))) => {
                     match c.op {
                         ConditionOp::Equals => Ok(lhs == &c.rhs),
@@ -341,7 +353,7 @@ impl MacroExpander {
 
     fn macro_expand_symbols(
         &self,
-        args: &HashMap<NonterminalString, SymbolKind>,
+        args: &HashMap<NonterminalString, Symbol>,
         expr: &[Symbol],
     ) -> Vec<Symbol> {
         expr.iter()
@@ -351,7 +363,7 @@ impl MacroExpander {
 
     fn macro_expand_expr_symbol(
         &self,
-        args: &HashMap<NonterminalString, SymbolKind>,
+        args: &HashMap<NonterminalString, Symbol>,
         expr: &ExprSymbol,
     ) -> ExprSymbol {
         ExprSymbol {
@@ -361,7 +373,7 @@ impl MacroExpander {
 
     fn macro_expand_symbol(
         &self,
-        args: &HashMap<NonterminalString, SymbolKind>,
+        args: &HashMap<NonterminalString, Symbol>,
         symbol: &Symbol,
     ) -> Symbol {
         let kind = match symbol.kind {
@@ -370,7 +382,8 @@ impl MacroExpander {
             }
             SymbolKind::Terminal(ref id) => SymbolKind::Terminal(id.clone()),
             SymbolKind::Nonterminal(ref id) => match args.get(id) {
-                Some(sym) => sym.clone(),
+                // Keep the span of the argument, so that errors point to the macro use.
+                Some(sym) => return sym.clone(),
                 None => SymbolKind::Nonterminal(id.clone()),
             },
             SymbolKind::Macro(ref msym) => SymbolKind::Macro(MacroSymbol {

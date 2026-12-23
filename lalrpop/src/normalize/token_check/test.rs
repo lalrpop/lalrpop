@@ -1,6 +1,7 @@
 use crate::grammar::parse_tree::Grammar;
 use crate::lexer::dfa::interpret;
 use crate::normalize::NormResult;
+use crate::normalize::macro_expand::expand_macros;
 use crate::normalize::resolve::resolve;
 use crate::parser;
 use crate::test_util;
@@ -13,6 +14,14 @@ fn validate_grammar(grammar: &str) -> NormResult<Grammar> {
 
 fn check_err(expected_err: &str, grammar: &str, span: &str) {
     let err = validate_grammar(grammar).unwrap_err();
+    test_util::check_norm_err(expected_err, span, err);
+}
+
+fn check_macro_err(expected_err: &str, grammar: &str, span: &str) {
+    let parsed_grammar = parser::parse_grammar(grammar).expect("parse grammar");
+    let err = expand_macros(parsed_grammar, 20)
+        .and_then(super::validate)
+        .unwrap_err();
     test_util::check_norm_err(expected_err, span, err);
 }
 
@@ -50,6 +59,34 @@ fn unknown_id_terminal() {
         r#"terminal `"foo"` does not have a pattern defined for it"#,
         r#"grammar; extern { enum Term { } } X = X "foo";"#,
         r#"                                        ~~~~~ "#,
+    );
+}
+
+/// An undefined terminal passed to a macro is reported where it was passed.
+#[test]
+fn unknown_terminal_in_macro_arg() {
+    check_macro_err(
+        r#"terminal `","` does not have a pattern defined for it"#,
+        r#"grammar; extern { enum T { "a" => A } } L<E, D> = (<E> D)* E?; X = L<"a", ",">;"#,
+        r#"                                                                          ~~~  "#,
+    );
+}
+
+#[test]
+fn unknown_terminal_in_nested_macro_arg() {
+    check_macro_err(
+        r#"terminal `","` does not have a pattern defined for it"#,
+        r#"grammar; extern { enum T { "a" => A } } M<D> = "a" D; N<D> = M<D>; X = N<",">;"#,
+        r#"                                                                         ~~~  "#,
+    );
+}
+
+#[test]
+fn unknown_terminal_in_macro_body() {
+    check_macro_err(
+        r#"terminal `","` does not have a pattern defined for it"#,
+        r#"grammar; extern { enum T { "a" => A } } L<E> = E ","; X = L<"a">;"#,
+        r#"                                                 ~~~              "#,
     );
 }
 

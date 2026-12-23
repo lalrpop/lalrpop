@@ -1,5 +1,6 @@
+use crate::normalize::normalize_without_validating;
 use crate::parser;
-use crate::test_util::compare;
+use crate::test_util::{check_norm_err, compare};
 
 use super::expand_macros;
 
@@ -115,6 +116,17 @@ fn test_lookahead() {
     .unwrap();
 
     compare(actual, expected);
+}
+
+/// The symbols of the macro body are reported, even though `T` is replaced by an
+/// argument from elsewhere in the file.
+#[test]
+fn test_wrong_number_of_anonymous_sources() {
+    let grammar = r#"grammar; M<T>: () = T "b" => f(<>, <>, <>); pub X: () = M<"a"> => ();"#;
+    let span = r#"                    ~~~~~                                            "#;
+
+    let err = normalize_without_validating(parser::parse_grammar(grammar).unwrap()).unwrap_err();
+    check_norm_err("there must be the same number of sources", span, err);
 }
 
 #[test]
