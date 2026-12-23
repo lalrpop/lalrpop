@@ -54,6 +54,15 @@ impl ContextSet {
         }
     }
 
+    /// Creates a context set with one value per conflict, unless they overlap.
+    pub fn from_columns(values: Vec<TokenSet>) -> Result<Self, OverlappingLookahead> {
+        let mut result = ContextSet::new(values.len());
+        for (i, set) in values.iter().enumerate() {
+            result.insert(ConflictIndex::new(i), set)?;
+        }
+        Ok(result)
+    }
+
     pub fn union(set1: &ContextSet, set2: &ContextSet) -> Result<Self, OverlappingLookahead> {
         let mut result = set1.clone();
         for (i, t) in set2.values.iter().enumerate() {

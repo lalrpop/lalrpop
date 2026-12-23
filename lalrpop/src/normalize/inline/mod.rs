@@ -18,15 +18,21 @@ pub fn inline(mut grammar: Grammar) -> NormResult<Grammar> {
 
 fn inline_nt(grammar: &mut Grammar, inline_nt: &NonterminalString) {
     let inline_productions = grammar.productions_for(inline_nt).to_vec();
+    let inline_symbol = Symbol::Nonterminal(inline_nt.clone());
     for data in grammar.nonterminals.values_mut() {
+        if !data
+            .productions
+            .iter()
+            .any(|production| production.symbols.contains(&inline_symbol))
+        {
+            continue;
+        }
+
         let mut new_productions = vec![];
         let mut new_action_fn_defns = vec![];
 
         for into_production in &data.productions {
-            if !into_production
-                .symbols
-                .contains(&Symbol::Nonterminal(inline_nt.clone()))
-            {
+            if !into_production.symbols.contains(&inline_symbol) {
                 new_productions.push(into_production.clone());
                 continue;
             }

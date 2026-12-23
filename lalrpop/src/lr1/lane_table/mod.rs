@@ -4,6 +4,7 @@ use crate::lr1::core::*;
 use crate::lr1::lookahead::Lookahead;
 
 mod construct;
+mod follow;
 mod lane;
 mod table;
 
