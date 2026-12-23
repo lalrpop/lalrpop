@@ -8,6 +8,8 @@ use crate::lr1::first;
 use crate::lr1::lane_table::*;
 use crate::lr1::lookahead::*;
 use crate::tls::Tls;
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::env;
 
 #[cfg(test)]
@@ -62,7 +64,8 @@ pub fn build_lr0_states(
 
 pub struct Lr<'grammar, L: LookaheadBuild> {
     grammar: &'grammar Grammar,
-    first_sets: first::FirstSets,
+    /// Only computed if needed, which is not the case for LR(0).
+    first_sets: OnceCell<first::FirstSets>,
     start_nt: NonterminalString,
     start_lookahead: L,
     permit_early_stop: bool,
@@ -72,7 +75,7 @@ impl<'grammar, L: LookaheadBuild> Lr<'grammar, L> {
     fn new(grammar: &'grammar Grammar, start_nt: NonterminalString, start_lookahead: L) -> Self {
         Lr {
             grammar,
-            first_sets: first::FirstSets::new(grammar),
+            first_sets: OnceCell::new(),
             start_nt,
             start_lookahead,
             permit_early_stop: false,
@@ -212,10 +215,14 @@ impl<'grammar, L: LookaheadBuild> Lr<'grammar, L> {
             .map(|item| (item.to_lr0(), item.lookahead))
             .collect();
 
+        // The moves already made. This set is never iterated, so its order does
+        // not affect the output.
+        let mut expanded = HashSet::new();
+
         while let Some(item) = stack.pop() {
             let lookahead = map.get(&item).unwrap().clone();
 
-            let shift_symbol = item.shift_symbol();
+            let shift_symbol = item.production.symbols[item.index..].split_first();
 
             // Check whether this is an item where the cursor
             // is resting on a non-terminal:
@@ -242,7 +249,11 @@ impl<'grammar, L: LookaheadBuild> Lr<'grammar, L> {
             //
             //   (a) FIRST(remainder)
             //   (b) if remainder may match epsilon, also our lookahead.
-            for new_item in L::epsilon_moves(self, nt, remainder, &lookahead) {
+            let new_lookahead = L::epsilon_lookahead(self, remainder, &lookahead);
+            if !expanded.insert((nt, new_lookahead.clone())) {
+                continue;
+            }
+            for new_item in self.items(nt, 0, &new_lookahead) {
                 let new_item0 = new_item.to_lr0();
                 if map.push(new_item0, new_item.lookahead) {
                     stack.push(new_item0);
@@ -313,42 +324,26 @@ pub trait LookaheadBuild: Lookahead {
     //
     //     X = ... (*) Y ...s [L]
     //
-    // where `nt` is `Y`, `remainder` is `...s`, and `lookahead` is
-    // `L`, computes the new items resulting from epsilon moves (if
-    // any). The technique of doing this will depend on the amount of
+    // where `remainder` is `...s`, and `lookahead` is `L`, computes the
+    // lookahead of the new items `Y = (*) ...` resulting from epsilon moves
+    // (if any). The technique of doing this will depend on the amount of
     // lookahead.
     //
-    // For example, if we have an LR0 item, then for each `Y = ...`
-    // production, we just add an `Y = (*) ...` item. But for LR1
-    // items, we have to add multiple items where we consider the
-    // lookahead from `FIRST(...s, L)`.
-    fn epsilon_moves<'grammar>(
-        lr: &Lr<'grammar, Self>,
-        nt: &NonterminalString,
-        remainder: &[Symbol],
-        lookahead: &Self,
-    ) -> Vec<Item<'grammar, Self>>;
+    // For example, if we have an LR0 item, there is none. But for LR1 items,
+    // we have to consider the lookahead from `FIRST(...s, L)`.
+    fn epsilon_lookahead(lr: &Lr<'_, Self>, remainder: &[Symbol], lookahead: &Self) -> Self;
 }
 
 impl LookaheadBuild for Nil {
-    fn epsilon_moves<'grammar>(
-        lr: &Lr<'grammar, Self>,
-        nt: &NonterminalString,
-        _remainder: &[Symbol],
-        lookahead: &Nil,
-    ) -> Vec<Lr0Item<'grammar>> {
-        lr.items(nt, 0, lookahead)
+    fn epsilon_lookahead(_lr: &Lr<'_, Self>, _remainder: &[Symbol], _lookahead: &Nil) -> Nil {
+        Nil
     }
 }
 
 impl LookaheadBuild for TokenSet {
-    fn epsilon_moves<'grammar>(
-        lr: &Lr<'grammar, Self>,
-        nt: &NonterminalString,
-        remainder: &[Symbol],
-        lookahead: &Self,
-    ) -> Vec<Lr1Item<'grammar>> {
-        let first_set = lr.first_sets.first1(remainder, lookahead);
-        lr.items(nt, 0, &first_set)
+    fn epsilon_lookahead(lr: &Lr<'_, Self>, remainder: &[Symbol], lookahead: &Self) -> Self {
+        lr.first_sets
+            .get_or_init(|| first::FirstSets::new(lr.grammar))
+            .first1(remainder, lookahead)
     }
 }

@@ -46,13 +46,27 @@ pub struct EpsilonMoves<'grammar> {
     map: HashMap<(StateIndex, &'grammar NonterminalString), Rc<EpsilonMove<'grammar>>>,
 }
 
+impl<'grammar> EpsilonMoves<'grammar> {
+    pub fn get<L: Lookahead>(
+        &mut self,
+        state: &State<'grammar, L>,
+        nonterminal: &'grammar NonterminalString,
+        first_sets: &FirstSets,
+    ) -> Rc<EpsilonMove<'grammar>> {
+        self.map
+            .entry((state.index, nonterminal))
+            .or_insert_with(|| Rc::new(EpsilonMove::new(state, nonterminal, first_sets)))
+            .clone()
+    }
+}
+
 /// Summarizes all the items `Y = ...p (*) X ...s` of a state, for some `X`.
-struct EpsilonMove<'grammar> {
+pub struct EpsilonMove<'grammar> {
     /// The union of `FIRST(...s)` for all the items, without EOF.
-    lookahead: TokenSet,
+    pub lookahead: TokenSet,
 
     /// The items where `...s` may derive epsilon.
-    transparent_items: Vec<Lr0Item<'grammar>>,
+    pub transparent_items: Vec<Lr0Item<'grammar>>,
 }
 
 impl<'grammar> EpsilonMove<'grammar> {
@@ -206,15 +220,9 @@ impl<'trace, 'grammar, L: Lookahead> LaneTracer<'trace, 'grammar, L> {
         // only have one production like `X' = X`, in which case this
         // step is useless, but sometimes in tests we don't observe
         // that restriction, so do it anyway.
-        let epsilon_move = self
-            .epsilon_moves
-            .map
-            .entry((state, nonterminal))
-            .or_insert_with(|| {
-                let state = &self.states[state.0];
-                Rc::new(EpsilonMove::new(state, nonterminal, self.first_sets))
-            })
-            .clone();
+        let epsilon_move =
+            self.epsilon_moves
+                .get(&self.states[state.0], nonterminal, self.first_sets);
         self.table
             .add_lookahead(state, conflict, &epsilon_move.lookahead);
         for &pred_item in &epsilon_move.transparent_items {

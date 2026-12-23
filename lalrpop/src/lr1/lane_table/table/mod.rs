@@ -69,6 +69,7 @@ impl LaneTable<'_> {
     /// the [README]; otherwise `Err` will be returned.
     ///
     /// [README]: ../README.md
+    #[cfg(test)]
     pub fn columns(&self) -> Result<ContextSet, OverlappingLookahead> {
         let mut columns = ContextSet::new(self.conflicts);
         for (&(_, conflict_index), set) in &self.lookaheads {

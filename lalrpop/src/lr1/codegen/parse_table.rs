@@ -576,21 +576,34 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
             state_type = state_type,
         );
 
+        // The new state for each nonterminal and state. Most of the entries
+        // are errors, so this is faster than looking up each one in `gotos`.
+        let mut gotos: Map<&NonterminalString, Vec<Option<usize>>> = self
+            .grammar
+            .nonterminals
+            .keys()
+            .map(|nonterminal| (nonterminal, vec![None; self.states.len()]))
+            .collect();
+        for (index, state) in self.states.iter().enumerate() {
+            for (nonterminal, new_state) in &state.gotos {
+                gotos.get_mut(nonterminal).unwrap()[index] = Some(new_state.0);
+            }
+        }
+        let gotos: Vec<_> = gotos.into_iter().collect();
+        let state_indices: Vec<usize> = (0..self.states.len()).collect();
+
         Self::emit_goto_match(
             self.out,
             "nt",
-            self.grammar.nonterminals.keys(),
+            &gotos,
             "state",
-            self.states.iter(),
-            |nonterminal, state| {
-                if let Some(&new_state) = state.gotos.get(nonterminal) {
-                    (
-                        Some(new_state.0 as i32),
-                        Comment::Goto(nonterminal, new_state.0),
-                    )
-                } else {
-                    (None, Comment::Error(nonterminal))
-                }
+            &state_indices,
+            |(nonterminal, new_states), &state| match new_states[state] {
+                Some(new_state) => (
+                    Some(new_state as i32),
+                    Comment::Goto(nonterminal, new_state),
+                ),
+                None => (None, Comment::Error(nonterminal)),
             },
         )?;
 

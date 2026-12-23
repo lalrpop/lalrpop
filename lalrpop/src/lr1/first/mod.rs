@@ -4,8 +4,6 @@ use crate::collections::{Map, map};
 use crate::grammar::repr::*;
 use crate::lr1::lookahead::{Token, TokenSet};
 
-use super::Lr1Tls;
-
 #[cfg(test)]
 mod test;
 
@@ -47,33 +45,15 @@ impl FirstSets {
                 }
 
                 Symbol::Nonterminal(nt) => {
-                    let mut empty_prod = false;
-                    match self.map.get(nt) {
-                        None => {
-                            // This should only happen during set
-                            // construction; it corresponds to an
-                            // entry that has not yet been
-                            // built. Otherwise, it would mean a
-                            // terminal with no productions. Either
-                            // way, the resulting first set should be
-                            // empty.
-                        }
-                        Some(set) => {
-                            result.reserve(set.len());
-                            Lr1Tls::with(|terminals| {
-                                for lookahead in set.iter() {
-                                    match lookahead {
-                                        Token::Eof => {
-                                            empty_prod = true;
-                                        }
-                                        Token::Error | Token::Terminal(_) => {
-                                            result.insert_with(lookahead, terminals);
-                                        }
-                                    }
-                                }
-                            })
-                        }
+                    // If there is no set, this should only happen during
+                    // set construction; it corresponds to an entry that has
+                    // not yet been built. Otherwise, it would mean a terminal
+                    // with no productions. Either way, the resulting first
+                    // set should be empty.
+                    if let Some(set) = self.map.get(nt) {
+                        result.union_with(set);
                     }
+                    let empty_prod = result.take_eof();
                     if !empty_prod {
                         return result;
                     }

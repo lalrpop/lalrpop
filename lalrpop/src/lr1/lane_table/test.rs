@@ -11,7 +11,9 @@ use crate::tls::Tls;
 use string_cache::DefaultAtom as Atom;
 
 use super::construct::*;
+use super::follow::*;
 use super::lane::*;
+use super::table::context_set::ContextSet;
 use super::table::*;
 
 macro_rules! tokens {
@@ -422,4 +424,105 @@ fn paper_example_large_build() {
         &tree,
         r#"[G: "y", [W: [U: "s"], [X: "k", "t"], [C: "c"]], "b"]"#,
     );
+}
+
+/// For every state of the grammar and every action that may be taken there,
+/// the follow sets must agree with the lane table built for that action.
+fn compare_follow_sets_with_lane_table(grammar: &Grammar, goal: &str) {
+    let states = match build::build_lr0_states(grammar, nt(goal)) {
+        Ok(states) => states,
+        Err(err) => err.states,
+    };
+    let start_nt = nt(goal);
+    let first_sets = FirstSets::new(grammar);
+    let state_graph = StateGraph::new(&states);
+    let mut follow_sets = FollowSets::default();
+
+    let mut num_actions = 0;
+    for state in &states {
+        let mut actions = super::conflicting_actions(state);
+        actions.extend(state.reductions.iter().map(|&(_, p)| Action::Reduce(p)));
+        for action in actions {
+            let mut epsilon_moves = EpsilonMoves::default();
+            let mut lane_tracer = LaneTracer::new(
+                grammar,
+                start_nt.clone(),
+                &states,
+                &first_sets,
+                &state_graph,
+                &mut epsilon_moves,
+                1,
+            );
+            lane_tracer.start_trace(state.index, ConflictIndex::new(0), action.clone());
+            let expected = lane_tracer.into_table().columns().unwrap();
+
+            let lookahead = FollowTracer {
+                states: &states,
+                first_sets: &first_sets,
+                state_graph: &state_graph,
+                epsilon_moves: &mut epsilon_moves,
+                follow_sets: &mut follow_sets,
+                start_nt: &start_nt,
+            }
+            .lookahead(state.index, &action);
+            let actual = ContextSet::from_columns(vec![lookahead]).unwrap();
+
+            expect_debug(actual, &format!("{expected:#?}"));
+            num_actions += 1;
+        }
+    }
+    assert!(num_actions > 0);
+}
+
+#[test]
+fn follow_sets_match_lane_table() {
+    let _tls = Tls::test();
+    for grammar in [paper_example_g0(), paper_example_g1(), example_g2()] {
+        let _lr1_tls = Lr1Tls::install(grammar.terminals.clone());
+        compare_follow_sets_with_lane_table(&grammar, "G");
+    }
+}
+
+/// Here the nonterminals follow each other in nested cycles, some of them
+/// through symbols that may be empty.
+#[test]
+fn follow_sets_match_lane_table_with_cycles() {
+    let _tls = Tls::test();
+    let grammar = normalized_grammar(
+        r#"
+grammar;
+
+pub G: () = {
+    "x" A => (),
+    B "y" => (),
+    G "z" C E => (),
+};
+
+A: () = {
+    "a" B E => (),
+    "a" A "+" C => (),
+    "n" => (),
+};
+
+B: () = {
+    "b" C E => (),
+    A E => (),
+    "n" => (),
+};
+
+C: () = {
+    "c" A E E => (),
+    "(" G ")" => (),
+    "a" B "q" E => (),
+    "n" => (),
+};
+
+E: () = {
+    "e" A => (),
+    => (),
+};
+"#,
+    );
+    let _lr1_tls = Lr1Tls::install(grammar.terminals.clone());
+    compare_follow_sets_with_lane_table(&grammar, "G");
 }
