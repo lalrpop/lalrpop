@@ -74,9 +74,10 @@ impl<W: Write> RustWrite<W> {
         Ok(())
     }
 
-    pub fn write_table_row<I, C>(&mut self, iterable: I) -> io::Result<()>
+    pub fn write_table_row<I, T, C>(&mut self, iterable: I) -> io::Result<()>
     where
-        I: IntoIterator<Item = (i32, C)>,
+        I: IntoIterator<Item = (T, C)>,
+        T: fmt::Display,
         C: fmt::Display,
     {
         let session = Tls::session();
@@ -97,6 +98,14 @@ impl<W: Write> RustWrite<W> {
             }
         }
         writeln!(self.write)
+    }
+
+    /// Writes the elements of an array, several on each line.
+    pub fn write_table<T: fmt::Display>(&mut self, elements: &[T]) -> io::Result<()> {
+        for line in elements.chunks(32) {
+            self.write_table_row(line.iter().map(|element| (element, "")))?;
+        }
+        Ok(())
     }
 
     // This function is intentionally not implemented with the `Write` trait

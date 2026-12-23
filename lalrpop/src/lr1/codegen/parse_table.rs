@@ -147,6 +147,7 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
             this.write_machine_definition()?;
             this.write_token_to_integer_fn()?;
             this.write_token_to_symbol_fn()?;
+            this.emit_reductions_table()?;
             this.write_simulate_reduce_fn()?;
             this.write_parser_fn()?;
             this.write_accepts_fn()?;
@@ -475,39 +476,60 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
     fn write_parse_table(&mut self) -> io::Result<()> {
         let state_type = self.custom.state_type;
 
-        // The table is a two-dimensional matrix indexed first by state
-        // and then by the terminal index. The value is described above.
+        // Conceptually, the table is a two-dimensional matrix indexed first
+        // by state and then by the terminal index. The value is described
+        // above. Most of the entries are errors, so store it packed.
+        let num_terminals = self.grammar.terminals.all.len();
+        let mut packed = PackedTable::new(num_terminals);
+        let emit_comments = Tls::session().emit_comments;
+        let mut offsets = Vec::with_capacity(self.states.len());
+        for state in self.states {
+            let row = self.action_row(state);
+            offsets.push(packed.reserve_row(row));
+        }
+        let offsets = packed.pack(&offsets);
+
+        // Where the row of each state starts in the packed table.
         rust!(
             self.out,
-            "const {}ACTION: &[{}] = &[",
+            "static {}ACTION_OFFSET: &[{}] = &[",
             self.prefix,
-            state_type
+            unsigned_type(packed.values.len()),
         );
-
         for (index, state) in self.states.iter().enumerate() {
             rust!(self.out, "// State {}", index);
-
-            if Tls::session().emit_comments {
+            if emit_comments {
                 for item in state.items.vec.iter() {
                     rust!(self.out, "//     {:?}", item);
                 }
-            }
-
-            // Write an action for each terminal (either shift, reduce, or error).
-            let custom = &self.custom;
-            let iterator = self.grammar.terminals.all.iter().map(|terminal| {
-                if let Some(new_state) = state.shifts.get(terminal) {
-                    (
-                        new_state.0 as i32 + 1,
-                        Comment::Goto(Token::Terminal(terminal.clone()), new_state.0),
-                    )
-                } else {
-                    Self::write_reduction(custom, state, &Token::Terminal(terminal.clone()))
+                let row = self.action_row(state);
+                for (terminal, action) in self.grammar.terminals.all.iter().zip(row) {
+                    if action != 0 {
+                        rust!(self.out, "// on {terminal}: {action}");
+                    }
                 }
-            });
-            self.out.write_table_row(iterator)?
+            }
+            rust!(self.out, "{},", offsets[index]);
         }
+        rust!(self.out, "];");
 
+        // Each entry comes with the terminal that it is for. If that is not the
+        // expected one, then the action is an error. Keeping the two together
+        // means that a lookup touches one cache line.
+        rust!(
+            self.out,
+            "static {}ACTION: &[({}, {})] = &[",
+            self.prefix,
+            unsigned_type(num_terminals),
+            state_type
+        );
+        let entries: Vec<_> = packed
+            .columns
+            .iter()
+            .zip(&packed.values)
+            .map(|(column, value)| format!("({column},{value})"))
+            .collect();
+        self.out.write_table(&entries)?;
         rust!(self.out, "];");
 
         rust!(
@@ -516,25 +538,27 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
             p = self.prefix,
             state_type = state_type,
         );
-
         rust!(
             self.out,
-            "{p}ACTION[(state as usize) {} + integer]",
-            // Leads to multliplication by 1
-            if self.grammar.terminals.all.len() == 1 {
-                "".to_string()
-            } else {
-                format!("* {}", self.grammar.terminals.all.len())
-            },
+            "let index = {p}ACTION_OFFSET[state as usize] as usize + integer;",
             p = self.prefix,
         );
-
+        rust!(
+            self.out,
+            "let (terminal, action) = {p}ACTION[index];",
+            p = self.prefix,
+        );
+        rust!(self.out, "if terminal as usize == integer {{");
+        rust!(self.out, "action");
+        rust!(self.out, "}} else {{");
+        rust!(self.out, "0");
+        rust!(self.out, "}}");
         rust!(self.out, "}}");
 
         // Actions on EOF. Indexed just by state.
         rust!(
             self.out,
-            "const {}EOF_ACTION: &[{}] = &[",
+            "static {}EOF_ACTION: &[{}] = &[",
             self.prefix,
             self.custom.state_type
         );
@@ -577,6 +601,23 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         self.emit_expected_tokens_from_states_fn()?;
 
         Ok(())
+    }
+
+    /// The row of the ACTION table for a state, indexed by terminal.
+    fn action_row(&self, state: &Lr1State<'grammar>) -> Vec<i32> {
+        let terminals = &self.grammar.terminals;
+        let mut row = vec![0; terminals.all.len()];
+        // If several reductions apply, the first one wins.
+        for (lookahead, production) in state.reductions.iter().rev() {
+            let action = -(self.custom.reduce_indices[production] as i32 + 1);
+            for index in lookahead.terminal_indices() {
+                row[index] = action;
+            }
+        }
+        for (terminal, new_state) in &state.shifts {
+            row[terminals.bits[terminal]] = new_state.0 as i32 + 1;
+        }
+        row
     }
 
     fn emit_goto_match<'a, 'k, K: 'k, K2: 'k, T>(
@@ -928,11 +969,8 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
             .emit()?;
         rust!(self.out, "{{");
 
-        rust!(
-            self.out,
-            "let ({p}pop_states, {p}nonterminal) = match {p}action {{",
-            p = self.prefix
-        );
+        rust!(self.out, "match {}action {{", self.prefix);
+        let mut identities = vec![];
         for (production, index) in self
             .grammar
             .nonterminals
@@ -940,6 +978,11 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
             .flat_map(|nt| &nt.productions)
             .zip(0..)
         {
+            if self.is_identity(production) {
+                identities.push(index);
+                continue;
+            }
+
             rust!(self.out, "{} => {{", index);
             // In debug builds LLVM is not very good at reusing stack space which makes this
             // reduce function take up O(number of states) space. By wrapping each reduce action in
@@ -956,7 +999,7 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
                 let phantom_data_expr = self.phantom_data_expr();
                 rust!(
                     self.out,
-                    "{p}reduce{}({}{p}lookahead_start, {p}symbols, {})",
+                    "{p}reduce{}({}{p}lookahead_start, {p}symbols, {});",
                     index,
                     self.grammar.user_parameter_refs(),
                     phantom_data_expr,
@@ -968,12 +1011,21 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
 
             rust!(self.out, "}}");
         }
+        if !identities.is_empty() {
+            // The value stays on the stack, only the state changes.
+            rust!(self.out, "{} => {{}}", range_pattern(&identities));
+        }
         rust!(
             self.out,
             "_ => panic!(\"invalid action code {{{}action}}\")",
             self.prefix
         );
-        rust!(self.out, "}};");
+        rust!(self.out, "}}");
+        rust!(
+            self.out,
+            "let ({p}pop_states, {p}nonterminal) = {p}REDUCTIONS[{p}action as usize];",
+            p = self.prefix
+        );
 
         // pop the consumed states from the stack
         rust!(
@@ -983,7 +1035,7 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         );
         rust!(
             self.out,
-            "{p}states.truncate({p}states_len - {p}pop_states);",
+            "{p}states.truncate({p}states_len - {p}pop_states as usize);",
             p = self.prefix
         );
 
@@ -995,7 +1047,7 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
 
         rust!(
             self.out,
-            "let {p}next_state = {p}goto({p}state, {p}nonterminal);",
+            "let {p}next_state = {p}goto({p}state, {p}nonterminal as usize);",
             p = self.prefix
         );
         if DEBUG_PRINT {
@@ -1010,6 +1062,60 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
         rust!(self.out, "None");
         rust!(self.out, "}}");
         Ok(())
+    }
+
+    /// Emits a table with the number of symbols that each production pops and
+    /// the index of the nonterminal it produces. It is shared by all the
+    /// reductions, and by the simulated ones.
+    fn emit_reductions_table(&mut self) -> io::Result<()> {
+        let mut nonterminal_indices = Map::new();
+        for (index, nonterminal) in self.custom.all_nonterminals.iter().enumerate() {
+            nonterminal_indices.insert(nonterminal, index);
+        }
+        let reductions: Vec<_> = self
+            .grammar
+            .nonterminals
+            .values()
+            .flat_map(|nt| &nt.productions)
+            .map(|p| (p.symbols.len(), nonterminal_indices[&p.nonterminal]))
+            .collect();
+        let max_symbols = reductions.iter().map(|&(len, _)| len).max().unwrap_or(0);
+
+        rust!(
+            self.out,
+            "static {}REDUCTIONS: &[({}, {})] = &[",
+            self.prefix,
+            unsigned_type(max_symbols),
+            unsigned_type(self.custom.all_nonterminals.len()),
+        );
+        for (num_symbols, nonterminal) in reductions {
+            rust!(self.out, "({num_symbols}, {nonterminal}),");
+        }
+        rust!(self.out, "];");
+        Ok(())
+    }
+
+    /// True if reducing `production` leaves the symbol stack as it is: the
+    /// production has one symbol, and its action just returns the value of
+    /// that symbol, whose type is the same.
+    fn is_identity(&self, production: &Production) -> bool {
+        let [symbol] = &production.symbols[..] else {
+            return false;
+        };
+        let nonterminal = Symbol::Nonterminal(production.nonterminal.clone());
+        if production.nonterminal == self.start_symbol
+            || self.custom.variant_names[symbol] != self.custom.variant_names[&nonterminal]
+        {
+            return false;
+        }
+        let defn = &self.grammar.action_fn_defns[production.action.index()];
+        match &defn.kind {
+            ActionFnDefnKind::User(data) if !defn.fallible => match &data.arg_patterns[..] {
+                [ArgPattern::Name(name)] => data.code.trim() == &*name.name,
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     fn emit_reduce_action_functions(&mut self) -> io::Result<()> {
@@ -1046,7 +1152,6 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
             .fn_header(&Visibility::Priv, format!("{}reduce{}", self.prefix, index))
             .with_grammar(self.grammar)
             .with_parameters(parameters)
-            .with_return_type("(usize, usize)")
             .emit()?;
         rust!(self.out, "{{");
         Ok(())
@@ -1163,21 +1268,6 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
             p = self.prefix
         );
 
-        // produce the index that we will use to extract the next state
-        // from GOTO array
-        let index = self
-            .custom
-            .all_nonterminals
-            .iter()
-            .position(|x| *x == production.nonterminal)
-            .unwrap();
-        rust!(
-            self.out,
-            "({len}, {index})",
-            len = production.symbols.len(),
-            index = index,
-        );
-
         Ok(())
     }
 
@@ -1201,6 +1291,7 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
     fn emit_downcast_fn(&mut self, variant_name: &str, variant_ty: TypeRepr) -> io::Result<()> {
         let spanned_symbol_type = self.spanned_symbol_type();
 
+        rust!(self.out, "#[allow(clippy::forget_non_drop)]");
         rust!(self.out, "fn {}pop_{}<", self.prefix, variant_name);
         for type_parameter in &self.custom.symbol_type_params {
             rust!(self.out, "  {},", type_parameter);
@@ -1240,7 +1331,13 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
             self.prefix,
             self.prefix
         );
-        rust!(self.out, "_ => {}symbol_type_mismatch()", self.prefix);
+        // This never happens, so the symbol does not need to be dropped. If it
+        // was, the compiler would have to move the whole symbol out of the
+        // stack first, rather than just the value, which can be much smaller.
+        rust!(self.out, "{}other => {{", self.prefix);
+        rust!(self.out, "core::mem::forget({}other);", self.prefix);
+        rust!(self.out, "{}symbol_type_mismatch()", self.prefix);
+        rust!(self.out, "}}");
         rust!(self.out, "}}");
 
         rust!(self.out, "}}");
@@ -1276,63 +1373,41 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
             .emit()?;
         rust!(self.out, "{{");
 
-        rust!(self.out, "match {p}reduce_index {{", p = self.prefix,);
-        for (production, index) in self
-            .grammar
-            .nonterminals
-            .values()
-            .flat_map(|nt| &nt.productions)
-            .zip(0..)
-        {
-            if Tls::session().emit_comments {
-                rust!(self.out, "// simulate {:?}", production);
-            }
-
-            // if we just reduced the start symbol, that is also an accept criteria
-            if production.nonterminal == self.start_symbol {
-                rust!(
-                    self.out,
-                    "{index} => {p}state_machine::SimulatedReduce::Accept,",
-                    index = index,
-                    p = self.prefix,
-                );
-            } else {
-                let num_symbols = production.symbols.len();
-                let nt = self
-                    .custom
-                    .all_nonterminals
-                    .iter()
-                    .position(|x| *x == production.nonterminal)
-                    .unwrap();
-                rust!(self.out, "{} => {{", index);
-                if DEBUG_PRINT {
-                    rust!(
-                        self.out,
-                        "println!(r##\"accepts: simulating {:?}\"##);",
-                        production
-                    );
-                }
-                rust!(
-                    self.out,
-                    "{p}state_machine::SimulatedReduce::Reduce {{",
-                    p = self.prefix,
-                );
-                rust!(
-                    self.out,
-                    "states_to_pop: {num_symbols},",
-                    num_symbols = num_symbols,
-                );
-                rust!(self.out, "nonterminal_produced: {nt},", nt = nt);
-                rust!(self.out, "}}");
-                rust!(self.out, "}}");
-            }
-        }
+        // If we just reduced the start symbol, that is also an accept criteria.
+        let start_production = &self.grammar.productions_for(&self.start_symbol)[0];
         rust!(
             self.out,
-            "_ => panic!(\"invalid reduction index {{{}reduce_index}}\")",
-            self.prefix,
+            "if {p}reduce_index == {} {{",
+            self.custom.reduce_indices[start_production],
+            p = self.prefix,
         );
-        rust!(self.out, "}}"); // end match
+        rust!(
+            self.out,
+            "return {p}state_machine::SimulatedReduce::Accept;",
+            p = self.prefix,
+        );
+        rust!(self.out, "}}");
+        rust!(
+            self.out,
+            "let ({p}pop_states, {p}nonterminal) = {p}REDUCTIONS[{p}reduce_index as usize];",
+            p = self.prefix,
+        );
+        rust!(
+            self.out,
+            "{p}state_machine::SimulatedReduce::Reduce {{",
+            p = self.prefix,
+        );
+        rust!(
+            self.out,
+            "states_to_pop: {}pop_states as usize,",
+            self.prefix
+        );
+        rust!(
+            self.out,
+            "nonterminal_produced: {}nonterminal as usize,",
+            self.prefix
+        );
+        rust!(self.out, "}}");
 
         rust!(self.out, "}}");
         Ok(())
@@ -1543,7 +1618,7 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
     /// Emit the array of terminal tokens for use in generating error output
     fn emit_terminal_repr_list(&mut self) -> io::Result<()> {
         rust!(self.out, "#[allow(clippy::needless_raw_string_hashes)]");
-        rust!(self.out, "const {}TERMINAL: &[&str] = &[", self.prefix);
+        rust!(self.out, "static {}TERMINAL: &[&str] = &[", self.prefix);
         let all_terminals = if self.grammar.uses_error_recovery {
             // Subtract one to exclude the error terminal
             &self.grammar.terminals.all[..self.grammar.terminals.all.len() - 1]
@@ -1641,6 +1716,157 @@ impl<'ascent, 'grammar, W: Write> CodeGenerator<'ascent, 'grammar, W, TableDrive
     }
 }
 
+/// The smallest unsigned integer type that can hold `max_value`.
+fn unsigned_type(max_value: usize) -> &'static str {
+    if max_value <= u8::MAX as usize {
+        "u8"
+    } else if max_value <= u16::MAX as usize {
+        "u16"
+    } else {
+        "u32"
+    }
+}
+
+/// A pattern that matches the given sorted numbers, such as `1 | 4..=7`.
+fn range_pattern(numbers: &[usize]) -> String {
+    let mut ranges: Vec<(usize, usize)> = vec![];
+    for &number in numbers {
+        match ranges.last_mut() {
+            Some((_, end)) if *end + 1 == number => *end = number,
+            _ => ranges.push((number, number)),
+        }
+    }
+    ranges
+        .iter()
+        .format_with(" | ", |&(start, end), f| {
+            if start == end {
+                f(&start)
+            } else {
+                f(&format_args!("{start}..={end}"))
+            }
+        })
+        .to_string()
+}
+
+/// A set of integers that can be read 64 at a time.
+struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    fn new() -> Self {
+        BitSet { words: vec![] }
+    }
+
+    fn insert(&mut self, index: usize) {
+        let word = index / 64;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        self.words[word] |= 1 << (index % 64);
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        self.window(index) & 1 != 0
+    }
+
+    /// Returns whether each of the 64 integers from `start` on is in the set.
+    fn window(&self, start: usize) -> u64 {
+        let word = |index: usize| self.words.get(index).copied().unwrap_or(0);
+        let shift = start % 64;
+        let low = word(start / 64) >> shift;
+        if shift == 0 {
+            low
+        } else {
+            low | word(start / 64 + 1) << (64 - shift)
+        }
+    }
+}
+
+/// Packs a sparse matrix into one array by overlapping its rows, so that the
+/// entries of one row fill the gaps of others. A second array has the column
+/// of each entry, to tell apart the entries of the overlapping rows.
+struct PackedTable {
+    num_columns: usize,
+
+    /// The distinct rows. Equal ones are stored just once.
+    rows: Map<Vec<i32>, usize>,
+
+    /// `num_columns` for the entries that are not used.
+    columns: Vec<usize>,
+    values: Vec<i32>,
+}
+
+impl PackedTable {
+    fn new(num_columns: usize) -> Self {
+        PackedTable {
+            num_columns,
+            rows: Map::new(),
+            columns: vec![],
+            values: vec![],
+        }
+    }
+
+    /// Adds a row and returns its identifier, to be passed to `pack`.
+    fn reserve_row(&mut self, row: Vec<i32>) -> usize {
+        let len = self.rows.len();
+        *self.rows.entry(row).or_insert(len)
+    }
+
+    /// Places all the rows, and returns the offset of each given identifier.
+    fn pack(&mut self, ids: &[usize]) -> Vec<usize> {
+        // Place the fullest rows first, because they are the hardest to fit.
+        let mut rows: Vec<(Vec<usize>, &Vec<i32>, usize)> = self
+            .rows
+            .iter()
+            .map(|(row, &id)| {
+                let used = (0..self.num_columns).filter(|&c| row[c] != 0).collect();
+                (used, row, id)
+            })
+            .collect();
+        rows.sort_by_key(|(used, _, id)| (std::cmp::Reverse(used.len()), *id));
+
+        let mut offsets = vec![0; rows.len()];
+        let mut entry_used = BitSet::new();
+        // Two rows with the same offset could not be told apart.
+        let mut offset_used = BitSet::new();
+        let mut first_free = 0;
+        for (used, row, id) in rows {
+            while entry_used.contains(first_free) {
+                first_free += 1;
+            }
+            // Test 64 offsets at a time, one per bit.
+            let mut offset = first_free.saturating_sub(used.first().copied().unwrap_or(0));
+            loop {
+                let mut rejected = offset_used.window(offset);
+                for &column in &used {
+                    if rejected == u64::MAX {
+                        break;
+                    }
+                    rejected |= entry_used.window(offset + column);
+                }
+                offset += rejected.trailing_ones() as usize;
+                if rejected != u64::MAX {
+                    break;
+                }
+            }
+
+            // Always leave room for a whole row, so that lookups are in bounds.
+            let len = self.columns.len().max(offset + self.num_columns);
+            self.columns.resize(len, self.num_columns);
+            self.values.resize(len, 0);
+            offset_used.insert(offset);
+            for column in used {
+                entry_used.insert(offset + column);
+                self.columns[offset + column] = column;
+                self.values[offset + column] = row[column];
+            }
+            offsets[id] = offset;
+        }
+        ids.iter().map(|&id| offsets[id]).collect()
+    }
+}
+
 struct MachineParameters {
     type_parameters: Vec<TypeParameter>,
     fields: Vec<Parameter>,
@@ -1679,6 +1905,52 @@ impl MachineParameters {
             type_parameters,
             fields,
             where_clauses,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_patterns() {
+        assert_eq!(range_pattern(&[3]), "3");
+        assert_eq!(range_pattern(&[0, 1, 4, 6, 7, 8]), "0..=1 | 4 | 6..=8");
+    }
+
+    #[test]
+    fn packed_table_returns_every_entry() {
+        // Wide enough for the rows to cross the 64 bit words.
+        const COLUMNS: usize = 150;
+        let mut rows: Vec<Vec<i32>> = (1..60)
+            .map(|step| {
+                (0..COLUMNS)
+                    .map(|column| match (column + step) % step {
+                        0 => (step * 1000 + column) as i32,
+                        _ => 0,
+                    })
+                    .collect()
+            })
+            .collect();
+        rows.push(vec![0; COLUMNS]);
+        rows.push(rows[7].clone());
+
+        let mut table = PackedTable::new(COLUMNS);
+        let ids: Vec<_> = rows.iter().map(|r| table.reserve_row(r.clone())).collect();
+        let offsets = table.pack(&ids);
+
+        assert_eq!(offsets[7], offsets[60]);
+        for (row, offset) in rows.iter().zip(offsets) {
+            for (column, &expected) in row.iter().enumerate() {
+                let index = offset + column;
+                let found = if table.columns[index] == column {
+                    table.values[index]
+                } else {
+                    0
+                };
+                assert_eq!(found, expected);
+            }
         }
     }
 }

@@ -255,6 +255,14 @@ impl TokenSet {
         !self.is_disjoint(other)
     }
 
+    /// The indices in `TerminalSet::all` of the terminals in this set.
+    pub fn terminal_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let num_terminals = with(|terminals| terminals.all.len());
+        self.bit_set
+            .iter()
+            .take_while(move |&bit| bit < num_terminals)
+    }
+
     pub fn iter(&self) -> TokenSetIter<'_> {
         TokenSetIter {
             bit_set: self.bit_set.iter(),
