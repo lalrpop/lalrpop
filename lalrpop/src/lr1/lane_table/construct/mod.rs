@@ -5,8 +5,9 @@ use crate::grammar::repr::*;
 use crate::lr1::build;
 use crate::lr1::core::*;
 use crate::lr1::first::FirstSets;
-use crate::lr1::lane_table::lane::LaneTracer;
-use crate::lr1::lane_table::table::context_set::OverlappingLookahead;
+use crate::lr1::lane_table::follow::{FollowSets, FollowTracer};
+use crate::lr1::lane_table::lane::{EpsilonMoves, LaneTracer};
+use crate::lr1::lane_table::table::context_set::{ContextSet, OverlappingLookahead};
 use crate::lr1::lane_table::table::{ConflictIndex, LaneTable};
 use crate::lr1::lookahead::{Lookahead, TokenSet};
 use crate::lr1::state_graph::StateGraph;
@@ -65,6 +66,10 @@ impl<'grammar> LaneTableConstruct<'grammar> {
         // Convert the LR(0) states into LR(0-1) states.
         let mut states = self.promote_lr0_states(states);
 
+        let mut state_graph = StateGraph::new(&states);
+        let mut epsilon_moves = EpsilonMoves::default();
+        let mut follow_sets = FollowSets::default();
+
         // For each inconsistent state, apply the lane-table algorithm to
         // resolve it.
         for i in 0.. {
@@ -72,8 +77,22 @@ impl<'grammar> LaneTableConstruct<'grammar> {
                 break;
             }
 
-            match self.resolve_inconsistencies(&mut states, StateIndex(i)) {
-                Ok(()) => {}
+            let num_states = states.len();
+            match self.resolve_inconsistencies(
+                &mut states,
+                &state_graph,
+                &mut epsilon_moves,
+                &mut follow_sets,
+                StateIndex(i),
+            ) {
+                Ok(()) => {
+                    // Transitions are only redirected to newly cloned states,
+                    // so the graph is unchanged if no state was added.
+                    if states.len() != num_states {
+                        state_graph = StateGraph::new(&states);
+                        follow_sets = FollowSets::default();
+                    }
+                }
                 Err(_) => {
                     // We failed because of irreconcilable conflicts
                     // somewhere. Just compute the conflicts from the final set of
@@ -129,6 +148,9 @@ impl<'grammar> LaneTableConstruct<'grammar> {
     fn resolve_inconsistencies(
         &self,
         states: &mut Vec<Lr1State<'grammar>>,
+        state_graph: &StateGraph,
+        epsilon_moves: &mut EpsilonMoves<'grammar>,
+        follow_sets: &mut FollowSets<'grammar>,
         inconsistent_state: StateIndex,
     ) -> Result<(), StateIndex> {
         debug!(
@@ -160,13 +182,33 @@ impl<'grammar> LaneTableConstruct<'grammar> {
 
         debug!("resolve_inconsistencies: conflicting_actions={:?}", actions);
 
-        let table = self.build_lane_table(states, inconsistent_state, &actions);
-
         // Consider first the "LALR" case, where the lookaheads for each
         // action are completely disjoint.
-        if self.attempt_lalr(&mut states[inconsistent_state.0], &table, &actions) {
+        let mut tracer = FollowTracer {
+            states,
+            first_sets: &self.first_sets,
+            state_graph,
+            epsilon_moves,
+            follow_sets,
+            start_nt: &self.start_nt,
+        };
+        let columns = ContextSet::from_columns(
+            actions
+                .iter()
+                .map(|action| tracer.lookahead(inconsistent_state, action))
+                .collect(),
+        );
+        if self.attempt_lalr(&mut states[inconsistent_state.0], columns, &actions) {
             return Ok(());
         }
+
+        let table = self.build_lane_table(
+            states,
+            state_graph,
+            epsilon_moves,
+            inconsistent_state,
+            &actions,
+        );
 
         // Construct the initial states; each state will map to a
         // context-set derived from its row in the lane-table. This is
@@ -215,10 +257,10 @@ impl<'grammar> LaneTableConstruct<'grammar> {
     fn attempt_lalr(
         &self,
         state: &mut Lr1State<'grammar>,
-        table: &LaneTable<'grammar>,
+        columns: Result<ContextSet, OverlappingLookahead>,
         actions: &Set<Action<'grammar>>,
     ) -> bool {
-        match table.columns() {
+        match columns {
             Ok(columns) => {
                 debug!("attempt_lalr, columns={:#?}", columns);
                 columns.apply(state, actions);
@@ -235,16 +277,18 @@ impl<'grammar> LaneTableConstruct<'grammar> {
     fn build_lane_table(
         &self,
         states: &[Lr1State<'grammar>],
+        state_graph: &StateGraph,
+        epsilon_moves: &mut EpsilonMoves<'grammar>,
         inconsistent_state: StateIndex,
         actions: &Set<Action<'grammar>>,
     ) -> LaneTable<'grammar> {
-        let state_graph = StateGraph::new(states);
         let mut tracer = LaneTracer::new(
             self.grammar,
             self.start_nt.clone(),
             states,
             &self.first_sets,
-            &state_graph,
+            state_graph,
+            epsilon_moves,
             actions.len(),
         );
         for (i, action) in actions.iter().enumerate() {

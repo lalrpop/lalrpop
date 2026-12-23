@@ -4,6 +4,7 @@ use crate::lr1::core::Item;
 use crate::lr1::first::FirstSets;
 use crate::lr1::interpret::interpret_partial;
 use crate::lr1::lookahead::{Token, TokenSet};
+use crate::lr1::state_graph::StateGraph;
 use crate::lr1::tls::Lr1Tls;
 use crate::test_util::{expect_debug, normalized_grammar};
 use crate::tls::Tls;
@@ -57,7 +58,8 @@ fn backtrace1() {
     let _lr1_tls = Lr1Tls::install(grammar.terminals.clone());
     let first_sets = FirstSets::new(&grammar);
     let states = build_states(&grammar, nt("Start")).unwrap();
-    let tracer = Tracer::new(&first_sets, &states);
+    let state_graph = StateGraph::new(&states);
+    let tracer = Tracer::new(&first_sets, &states, &state_graph);
     let state_stack = interpret_partial(&states, terms!["Int"]).unwrap();
     let top_state = *state_stack.last().unwrap();
 
@@ -142,7 +144,8 @@ pub Ty: () = {
     let _lr1_tls = Lr1Tls::install(grammar.terminals.clone());
     let first_sets = FirstSets::new(&grammar);
     let err = build_states(&grammar, nt("Ty")).unwrap_err();
-    let tracer = Tracer::new(&first_sets, &err.states);
+    let state_graph = StateGraph::new(&err.states);
+    let tracer = Tracer::new(&first_sets, &err.states, &state_graph);
     let conflict = err.conflicts[0].clone();
     println!("conflict={conflict:?}");
     let item = Item {
@@ -213,7 +216,8 @@ pub Ty: () = {
         lookahead: conflict.lookahead.clone(),
     };
     println!("item={item:?}");
-    let tracer = Tracer::new(&first_sets, &err.states);
+    let state_graph = StateGraph::new(&err.states);
+    let tracer = Tracer::new(&first_sets, &err.states, &state_graph);
     let graph = tracer.backtrace_reduce(conflict.state, item.to_lr0());
     expect_debug(
         &graph,
@@ -282,7 +286,8 @@ fn backtrace_filter() {
     let _lr1_tls = Lr1Tls::install(grammar.terminals.clone());
     let states = build_states(&grammar, nt("Start")).unwrap();
     let first_sets = FirstSets::new(&grammar);
-    let tracer = Tracer::new(&first_sets, &states);
+    let state_graph = StateGraph::new(&states);
+    let tracer = Tracer::new(&first_sets, &states, &state_graph);
     let state_stack = interpret_partial(&states, terms!["Int"]).unwrap();
     let top_state = *state_stack.last().unwrap();
 

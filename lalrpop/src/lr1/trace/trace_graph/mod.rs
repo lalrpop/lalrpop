@@ -4,7 +4,7 @@ use crate::lr1::core::*;
 use crate::lr1::example::*;
 use crate::lr1::first::*;
 use crate::lr1::lookahead::*;
-use petgraph::graph::{EdgeReference, Edges, NodeIndex};
+use petgraph::graph::{EdgeIndex, EdgeReference, Edges, NodeIndex};
 use petgraph::prelude::*;
 use petgraph::{Directed, EdgeDirection, Graph};
 use std::fmt::{Debug, Error, Formatter};
@@ -99,15 +99,16 @@ impl<'grammar> TraceGraph<'grammar> {
         &'graph self,
         lr0_item: Lr0Item<'grammar>,
     ) -> PathEnumerator<'graph, 'grammar> {
-        PathEnumerator::new(self, lr0_item)
+        PathEnumerator::new(self, lr0_item, None)
     }
 
     pub fn lr1_examples<'trace>(
         &'trace self,
-        first_sets: &'trace FirstSets,
+        first_sets: &FirstSets,
         item: &Lr1Item<'grammar>,
-    ) -> FilteredPathEnumerator<'trace, 'grammar> {
-        FilteredPathEnumerator::new(first_sets, self, item.to_lr0(), item.lookahead.clone())
+    ) -> PathEnumerator<'trace, 'grammar> {
+        let filter = LookaheadFilter::new(self, first_sets, &item.lookahead);
+        PathEnumerator::new(self, item.to_lr0(), Some(filter))
     }
 }
 
@@ -174,26 +175,40 @@ impl Debug for TraceGraph<'_> {
 pub struct PathEnumerator<'graph, 'grammar> {
     graph: &'graph TraceGraph<'grammar>,
     stack: Vec<EnumeratorState<'graph, 'grammar>>,
+
+    /// If set, only paths that this filter accepts are enumerated.
+    filter: Option<LookaheadFilter>,
 }
 
 struct EnumeratorState<'graph, 'grammar> {
     index: NodeIndex,
     symbol_sets: SymbolSets<'grammar>,
     edges: Edges<'graph, SymbolSets<'grammar>, Directed>,
+
+    /// True if the filter accepts every way to complete the path up to here.
+    /// Always true if there is no filter.
+    accepted: bool,
 }
 
 impl<'graph, 'grammar> PathEnumerator<'graph, 'grammar> {
-    fn new(graph: &'graph TraceGraph<'grammar>, lr0_item: Lr0Item<'grammar>) -> Self {
+    fn new(
+        graph: &'graph TraceGraph<'grammar>,
+        lr0_item: Lr0Item<'grammar>,
+        filter: Option<LookaheadFilter>,
+    ) -> Self {
         let start_state = graph.indices[&TraceGraphNode::Item(lr0_item)];
         let mut enumerator = PathEnumerator {
             graph,
             stack: vec![],
+            filter,
         };
         let edges = enumerator.incoming_edges(start_state);
+        let accepted = enumerator.filter.is_none();
         enumerator.stack.push(EnumeratorState {
             index: start_state,
             symbol_sets: SymbolSets::new(),
             edges,
+            accepted,
         });
         enumerator.find_next_trace();
         enumerator
@@ -257,7 +272,15 @@ impl<'graph, 'grammar> PathEnumerator<'graph, 'grammar> {
         if let Some(edge) = next {
             let index = edge.source();
             let symbol_sets = *edge.weight();
-            self.push_next_child(index, symbol_sets)
+            let mut accepted = self.stack.last().unwrap().accepted;
+            if let (false, Some(filter)) = (accepted, &self.filter) {
+                match filter.step(self.graph, edge.id(), index) {
+                    Step::Reject => return self.find_next_trace(),
+                    Step::Undecided => {}
+                    Step::Accept => accepted = true,
+                }
+            }
+            self.push_next_child(index, symbol_sets, accepted)
         } else {
             self.stack.pop();
             self.find_next_trace()
@@ -279,7 +302,12 @@ impl<'graph, 'grammar> PathEnumerator<'graph, 'grammar> {
     /// Finally, if the new node would NOT cause a cycle, then we can
     /// push it onto the stack so that it becomes the new top, and
     /// call `find_next_trace` to start searching its children.
-    fn push_next_child(&mut self, index: NodeIndex, symbol_sets: SymbolSets<'grammar>) -> bool {
+    fn push_next_child(
+        &mut self,
+        index: NodeIndex,
+        symbol_sets: SymbolSets<'grammar>,
+        accepted: bool,
+    ) -> bool {
         match self.graph.graph[index] {
             TraceGraphNode::Item(_) => {
                 // If we reached an item like
@@ -293,6 +321,7 @@ impl<'graph, 'grammar> PathEnumerator<'graph, 'grammar> {
                     index,
                     symbol_sets,
                     edges,
+                    accepted,
                 });
                 true
             }
@@ -305,6 +334,7 @@ impl<'graph, 'grammar> PathEnumerator<'graph, 'grammar> {
                         index,
                         symbol_sets,
                         edges,
+                        accepted,
                     });
                 }
                 self.find_next_trace()
@@ -314,23 +344,6 @@ impl<'graph, 'grammar> PathEnumerator<'graph, 'grammar> {
 
     pub fn found_trace(&self) -> bool {
         !self.stack.is_empty()
-    }
-
-    /// Returns the 1-context for the current trace. In other words,
-    /// the set of tokens that may appear next in the input. If this
-    /// trace was derived from a shiftable item, this will always be
-    /// the terminal that was to be shifted; if derived from a reduce
-    /// item, this constitutes the set of lookaheads that will trigger
-    /// a reduce.
-    pub fn first0(&self, first_sets: &FirstSets) -> TokenSet {
-        assert!(self.found_trace());
-        first_sets.first0(
-            self.stack[1]
-                .symbol_sets
-                .cursor
-                .into_iter()
-                .chain(self.stack.iter().flat_map(|s| s.symbol_sets.suffix)),
-        )
     }
 
     pub fn example(&self) -> Example {
@@ -411,45 +424,106 @@ impl Iterator for PathEnumerator<'_, '_> {
 }
 
 ///////////////////////////////////////////////////////////////////////////
-// FilteredPathEnumerator
-//
-// Like the path enumerator, but tests for examples with some specific
-// lookahead
+// LookaheadFilter
 
-pub struct FilteredPathEnumerator<'graph, 'grammar> {
-    base: PathEnumerator<'graph, 'grammar>,
-    first_sets: &'graph FirstSets,
-    lookahead: TokenSet,
+/// Selects the paths whose 1-context contains some specific lookahead.
+///
+/// The 1-context of a path is `FIRST(...)` of the suffixes on its edges, in
+/// order. The number of paths can be exponential in the size of the graph,
+/// so rather than computing the 1-context of each complete path, this looks
+/// at each edge once. The enumerator can then abandon a path as soon as no
+/// way to complete it would be accepted.
+struct LookaheadFilter {
+    /// Indexed by edge.
+    edges: Vec<EdgeFirst>,
+
+    /// Indexed by node. False if the 1-context of the paths that continue
+    /// from this node can never contain the lookahead.
+    may_accept: Vec<bool>,
+
+    /// True if the lookahead contains EOF, which is what `FIRST` contains if
+    /// all the symbols may derive epsilon.
+    accepts_epsilon: bool,
 }
 
-impl<'graph, 'grammar> FilteredPathEnumerator<'graph, 'grammar> {
-    fn new(
-        first_sets: &'graph FirstSets,
-        graph: &'graph TraceGraph<'grammar>,
-        lr0_item: Lr0Item<'grammar>,
-        lookahead: TokenSet,
-    ) -> Self {
-        FilteredPathEnumerator {
-            base: PathEnumerator::new(graph, lr0_item),
-            first_sets,
-            lookahead,
-        }
-    }
+/// Describes `FIRST(...)` for the symbols that one edge adds to a path.
+#[derive(Copy, Clone)]
+struct EdgeFirst {
+    contains_lookahead: bool,
+    derives_epsilon: bool,
 }
 
-impl Iterator for FilteredPathEnumerator<'_, '_> {
-    type Item = Example;
+enum Step {
+    /// No path that continues along this edge is accepted.
+    Reject,
+    /// It depends on the rest of the path.
+    Undecided,
+    /// Every path that continues along this edge is accepted.
+    Accept,
+}
 
-    fn next(&mut self) -> Option<Example> {
-        while self.base.found_trace() {
-            let firsts = self.base.first0(self.first_sets);
-            if firsts.is_intersecting(&self.lookahead) {
-                let example = self.base.example();
-                self.base.advance();
-                return Some(example);
+impl LookaheadFilter {
+    fn new(graph: &TraceGraph<'_>, first_sets: &FirstSets, lookahead: &TokenSet) -> Self {
+        let edges = graph
+            .graph
+            .edge_references()
+            .map(|edge| {
+                // The cursor is part of the context only on the first edge of
+                // a path, which is the one that leads to the starting item.
+                let symbol_sets = edge.weight();
+                let cursor = match graph.graph[edge.target()] {
+                    TraceGraphNode::Item(_) => symbol_sets.cursor,
+                    TraceGraphNode::Nonterminal(_) => None,
+                };
+                let mut first = first_sets.first0(cursor.into_iter().chain(symbol_sets.suffix));
+                let derives_epsilon = first.take_eof();
+                EdgeFirst {
+                    contains_lookahead: first.is_intersecting(lookahead),
+                    derives_epsilon,
+                }
+            })
+            .collect();
+
+        let mut filter = LookaheadFilter {
+            edges,
+            may_accept: vec![false; graph.graph.node_count()],
+            accepts_epsilon: lookahead.contains_eof(),
+        };
+
+        // Propagate `may_accept` along the edges until nothing changes.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for edge in graph.graph.edge_references() {
+                let target = edge.target().index();
+                if !filter.may_accept[target]
+                    && !matches!(filter.step(graph, edge.id(), edge.source()), Step::Reject)
+                {
+                    filter.may_accept[target] = true;
+                    changed = true;
+                }
             }
-            self.base.advance();
         }
-        None
+
+        filter
+    }
+
+    /// Decides what happens to a path that is undecided so far if it
+    /// continues along `edge`, which comes from the node `source`.
+    fn step(&self, graph: &TraceGraph<'_>, edge: EdgeIndex, source: NodeIndex) -> Step {
+        let first = self.edges[edge.index()];
+        if first.contains_lookahead {
+            return Step::Accept;
+        }
+        if !first.derives_epsilon {
+            return Step::Reject;
+        }
+        match graph.graph[source] {
+            // The path is complete, and all of its symbols derive epsilon.
+            TraceGraphNode::Item(_) if self.accepts_epsilon => Step::Accept,
+            TraceGraphNode::Item(_) => Step::Reject,
+            TraceGraphNode::Nonterminal(_) if self.may_accept[source.index()] => Step::Undecided,
+            TraceGraphNode::Nonterminal(_) => Step::Reject,
+        }
     }
 }

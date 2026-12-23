@@ -1,12 +1,13 @@
 //! Error reporting. For now very stupid and simplistic.
 
-use crate::collections::{Set, set};
+use crate::collections::{Map, Set, map, set};
 use crate::grammar::repr::*;
 use crate::lr1::core::*;
 use crate::lr1::example::{Example, ExampleStyles, ExampleSymbol};
 use crate::lr1::first::FirstSets;
 use crate::lr1::lookahead::{Token, TokenSet};
-use crate::lr1::trace::Tracer;
+use crate::lr1::state_graph::StateGraph;
+use crate::lr1::trace::{TraceGraph, Tracer};
 use crate::message::Message;
 use crate::message::builder::{BodyCharacter, Builder, Character, MessageBuilder};
 use crate::tls::Tls;
@@ -28,7 +29,12 @@ struct ErrorReportingCx<'cx, 'grammar> {
     grammar: &'grammar Grammar,
     first_sets: FirstSets,
     states: &'cx [Lr1State<'grammar>],
+    state_graph: StateGraph,
     conflicts: &'cx [Lr1Conflict<'grammar>],
+
+    /// The backtrace of each reduction examined so far. It does not depend
+    /// on the lookahead, and most conflicts involve many lookaheads.
+    reduce_traces: Map<(StateIndex, *const Production), TraceGraph<'grammar>>,
 }
 
 #[derive(Debug)]
@@ -96,7 +102,9 @@ impl<'cx, 'grammar> ErrorReportingCx<'cx, 'grammar> {
             grammar,
             first_sets: FirstSets::new(grammar),
             states,
+            state_graph: StateGraph::new(states),
             conflicts,
+            reduce_traces: map(),
         }
     }
 
@@ -577,11 +585,24 @@ impl<'cx, 'grammar> ErrorReportingCx<'cx, 'grammar> {
         action_examples: &[Example],
         reduce_examples: &[Example],
     ) -> Option<ConflictClassification> {
+        // There can be many examples, so index them rather than comparing
+        // every pair. If several are equal, the first one wins.
+        let mut reduce_by_symbols: Map<_, Option<&Example>> = action_examples
+            .iter()
+            .map(|action| ((action.cursor, &action.symbols), None))
+            .collect();
+        for reduce in reduce_examples {
+            if let Some(first) = reduce_by_symbols.get_mut(&(reduce.cursor, &reduce.symbols)) {
+                first.get_or_insert(reduce);
+            }
+        }
+
         action_examples
             .iter()
-            .cartesian_product(reduce_examples)
-            .filter(|&(action, reduce)| action.symbols == reduce.symbols)
-            .filter(|&(action, reduce)| action.cursor == reduce.cursor)
+            .filter_map(|action| {
+                let reduce = reduce_by_symbols[&(action.cursor, &action.symbols)]?;
+                Some((action, reduce))
+            })
             .map(|(action, reduce)| {
                 // Consider whether to call this a precedence
                 // error. We do this if we are stuck between reducing
@@ -686,27 +707,36 @@ impl<'cx, 'grammar> ErrorReportingCx<'cx, 'grammar> {
         // would help; but maybe we want to restrict it to cases
         // where inlining would help *all* the examples...?
 
+        // The outcome depends only on the upcoming symbols of each example.
+        // Many examples share those, so check each distinct pair just once.
+        let mut seen = set();
+        let reduce_candidates: Vec<_> = reduce_examples
+            .iter()
+            .filter_map(|reduce| Some((reduce, Self::inline_reduce_upcoming(reduce)?)))
+            .filter(|&(_, upcoming)| seen.insert(upcoming))
+            .collect();
+
+        let mut seen = set();
         action_examples
             .iter()
-            .cartesian_product(reduce_examples)
-            .filter_map(|(shift, reduce)| {
-                if self.try_classify_inline_example(shift, reduce) {
-                    let nt = &reduce.reductions[0].nonterminal;
-                    Some(ConflictClassification::SuggestInline {
-                        shift: shift.clone(),
-                        reduce: reduce.clone(),
-                        nonterminal: nt.clone(),
-                    })
-                } else {
-                    None
-                }
+            .map(|shift| (shift, Self::inline_shift_upcoming(shift)))
+            .filter(|&(_, upcoming)| seen.insert(upcoming))
+            .cartesian_product(&reduce_candidates)
+            .find(|&((_, shift_upcoming), &(_, reduce_upcoming))| {
+                self.upcoming_symbols_diverge(shift_upcoming, reduce_upcoming)
             })
-            .next()
+            .map(
+                |((shift, _), &(reduce, _))| ConflictClassification::SuggestInline {
+                    shift: shift.clone(),
+                    reduce: reduce.clone(),
+                    nonterminal: reduce.reductions[0].nonterminal.clone(),
+                },
+            )
     }
 
-    fn try_classify_inline_example(&self, shift: &Example, reduce: &Example) -> bool {
-        debug!("try_classify_inline_example({:?}, {:?})", shift, reduce);
-
+    /// Returns the symbols that can be shifted after the lookahead before
+    /// the next hard decision.
+    fn inline_shift_upcoming(shift: &Example) -> &[ExampleSymbol] {
         // In the case of shift, the example will look like
         //
         // ```
@@ -720,12 +750,12 @@ impl<'cx, 'grammar> ErrorReportingCx<'cx, 'grammar> {
         // We want to extract the symbols ...s1: these are the
         // things we are able to shift before being forced to
         // make our next hard decision (to reduce R0 or not).
-        let shift_upcoming = &shift.symbols[shift.cursor + 1..shift.reductions[0].end];
-        debug!(
-            "try_classify_inline_example: shift_upcoming={:?}",
-            shift_upcoming
-        );
+        &shift.symbols[shift.cursor + 1..shift.reductions[0].end]
+    }
 
+    /// Returns the symbols that can be shifted after inlining the first
+    /// reduction, or `None` if inlining it cannot help.
+    fn inline_reduce_upcoming(reduce: &Example) -> Option<&[ExampleSymbol]> {
         // For the reduce, the example might look like
         //
         // ```
@@ -742,15 +772,11 @@ impl<'cx, 'grammar> ErrorReportingCx<'cx, 'grammar> {
         // shifting no additional symbols. In this case, if we
         // inlined R0...Ri, then we know we can shift L.
         let r0_end = reduce.reductions[0].end;
-        let i = reduce.reductions.iter().position(|r| r.end != r0_end);
-        let i = match i {
-            Some(v) => v,
-            None => return false,
-        };
+        let i = reduce.reductions.iter().position(|r| r.end != r0_end)?;
         let ri = &reduce.reductions[i];
         let reduce_upcoming = &reduce.symbols[r0_end..ri.end];
         debug!(
-            "try_classify_inline_example: reduce_upcoming={:?} i={:?}",
+            "inline_reduce_upcoming: reduce_upcoming={:?} i={:?}",
             reduce_upcoming, i
         );
 
@@ -759,7 +785,7 @@ impl<'cx, 'grammar> ErrorReportingCx<'cx, 'grammar> {
         // and error messages (but the rest of the code below doesn't
         // make this assumption for the most part).
         if i != 1 {
-            return false;
+            return None;
         }
 
         // Make sure that all the things we are suggesting inlining
@@ -769,11 +795,18 @@ impl<'cx, 'grammar> ErrorReportingCx<'cx, 'grammar> {
             .iter()
             .any(|r| !duplicates.insert(r.nonterminal.clone()))
         {
-            return false;
+            return None;
         }
 
-        // Compare the two suffixes to see whether they
-        // diverge at some point.
+        Some(reduce_upcoming)
+    }
+
+    /// Compares the two suffixes to see whether they diverge at some point.
+    fn upcoming_symbols_diverge(
+        &self,
+        shift_upcoming: &[ExampleSymbol],
+        reduce_upcoming: &[ExampleSymbol],
+    ) -> bool {
         shift_upcoming
             .iter()
             .zip(reduce_upcoming)
@@ -811,7 +844,7 @@ impl<'cx, 'grammar> ErrorReportingCx<'cx, 'grammar> {
         conflicting_items
             .into_iter()
             .flat_map(|item| {
-                let tracer = Tracer::new(&self.first_sets, self.states);
+                let tracer = Tracer::new(&self.first_sets, self.states, &self.state_graph);
                 let shift_trace = tracer.backtrace_shift(conflict.state, item);
                 let local_examples: Vec<Example> = shift_trace.lr0_examples(item).collect();
                 local_examples
@@ -820,7 +853,7 @@ impl<'cx, 'grammar> ErrorReportingCx<'cx, 'grammar> {
     }
 
     fn reduce_examples(
-        &self,
+        &mut self,
         state: StateIndex,
         production: &'grammar Production,
         lookahead: Token,
@@ -831,8 +864,13 @@ impl<'cx, 'grammar> ErrorReportingCx<'cx, 'grammar> {
             index: production.symbols.len(),
             lookahead: TokenSet::from(lookahead),
         };
-        let tracer = Tracer::new(&self.first_sets, self.states);
-        let reduce_trace = tracer.backtrace_reduce(state, item.to_lr0());
+        let reduce_trace = self
+            .reduce_traces
+            .entry((state, std::ptr::from_ref(production)))
+            .or_insert_with(|| {
+                Tracer::new(&self.first_sets, self.states, &self.state_graph)
+                    .backtrace_reduce(state, item.to_lr0())
+            });
         reduce_trace.lr1_examples(&self.first_sets, &item).collect()
     }
 

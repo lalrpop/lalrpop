@@ -11,17 +11,21 @@ mod trace_graph;
 pub struct Tracer<'trace, 'grammar> {
     states: &'trace [Lr1State<'grammar>],
     first_sets: &'trace FirstSets,
-    state_graph: StateGraph,
+    state_graph: &'trace StateGraph,
     trace_graph: TraceGraph<'grammar>,
     visited_set: Set<(StateIndex, NonterminalString)>,
 }
 
 impl<'trace, 'grammar> Tracer<'trace, 'grammar> {
-    pub fn new(first_sets: &'trace FirstSets, states: &'trace [Lr1State<'grammar>]) -> Self {
+    pub fn new(
+        first_sets: &'trace FirstSets,
+        states: &'trace [Lr1State<'grammar>],
+        state_graph: &'trace StateGraph,
+    ) -> Self {
         Tracer {
             states,
             first_sets,
-            state_graph: StateGraph::new(states),
+            state_graph,
             trace_graph: TraceGraph::new(),
             visited_set: set(),
         }
