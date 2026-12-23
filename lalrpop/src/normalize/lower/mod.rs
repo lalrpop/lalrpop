@@ -8,9 +8,9 @@ use crate::grammar::parse_tree::{
     TerminalString, read_algorithm,
 };
 use crate::grammar::pattern::{Pattern, PatternKind};
-use crate::grammar::repr::{self as r, ArgPattern, Span};
+use crate::grammar::repr::{self as r, ArgPattern};
+use crate::normalize::NormResult;
 use crate::normalize::norm_util::{self, Symbols};
-use crate::normalize::{NormError, NormResult};
 use crate::session::Session;
 use string_cache::DefaultAtom as Atom;
 
@@ -429,28 +429,10 @@ impl<'s> LowerState<'s> {
                     name_strs.join(", ")
                 };
 
+                let spans: Vec<_> = anon_symbols.iter().map(|(_, sym)| sym.span).collect();
+                norm_util::check_anon_sources(&action, &spans)?;
+
                 let action = if action.matches("<>").count() > 1 {
-                    if action.matches("<>").count() != names.len() {
-                        // Here the error span will be based on the anon_symbols
-                        // since that is what I have the span information for.
-
-                        // Alternatively, one could pass in the action span
-                        // information instead of just the action string.
-                        let span_start = anon_symbols.first().unwrap().1.span;
-
-                        let span_end = anon_symbols.last().unwrap().1.span;
-
-                        let symbols_span = Span(span_start.0, span_end.1);
-
-                        return_err!(
-                            symbols_span,
-                            "When there are multiple `<>` in the action, \
-                             there must be the same number of sources for the `<>`s. \
-                             Found {} `<`>`s and {} anonymous sources.",
-                            action.matches("<>").count(),
-                            names.len()
-                        );
-                    }
                     names
                         .iter()
                         .fold(action, |acc, name| acc.replacen("<>", name.as_ref(), 1))

@@ -1,6 +1,7 @@
 use crate::grammar::parse_tree::{
-    ActionKind, Alternative, ArgPattern, ExprSymbol, Symbol, SymbolKind,
+    ActionKind, Alternative, ArgPattern, ExprSymbol, Span, Symbol, SymbolKind,
 };
+use crate::normalize::{NormError, NormResult};
 
 #[derive(Debug)]
 pub enum AlternativeAction<'a> {
@@ -57,6 +58,26 @@ pub fn analyze_expr(expr: &ExprSymbol) -> Symbols<'_> {
 
     // If they didn't choose anything with `<>`, make a tuple of everything.
     Symbols::Anon(expr.symbols.iter().enumerate().collect())
+}
+
+/// Checks that an action with multiple `<>` has one anonymous symbol for each.
+/// `spans` are the spans of those symbols, in order.
+pub fn check_anon_sources(action: &str, spans: &[Span]) -> NormResult<()> {
+    let count = action.matches("<>").count();
+    if count > 1 && count != spans.len() {
+        // The action is just a string without a span, so point to the symbols.
+        let symbols_span = Span(spans.first().unwrap().0, spans.last().unwrap().1);
+
+        return_err!(
+            symbols_span,
+            "When there are multiple `<>` in the action, \
+             there must be the same number of sources for the `<>`s. \
+             Found {} `<`>`s and {} anonymous sources.",
+            count,
+            spans.len()
+        );
+    }
+    Ok(())
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
