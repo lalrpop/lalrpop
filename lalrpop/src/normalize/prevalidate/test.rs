@@ -1,7 +1,9 @@
 use crate::parser;
 use crate::test_util;
+use crate::tls::Tls;
 
 fn check_err(expected_err: &str, grammar: &str, span: &str) {
+    let _tls = Tls::test_string(grammar);
     let parsed_grammar = parser::parse_grammar(grammar).unwrap();
     let err = super::validate(&parsed_grammar).unwrap_err();
     test_util::check_norm_err(expected_err, span, err);
@@ -13,6 +15,25 @@ fn named_symbols() {
         r#"named symbols \(like `"Num"`\) require a custom action"#,
         r#"grammar; Term = { <n:"Num"> };"#,
         r#"                     ~~~~~    "#,
+    );
+}
+
+#[test]
+fn named_symbols_before_comma_within_line() {
+    check_err(
+        r#"named symbols \(like `"Num"`\) require a custom action; .* write `","` to match a comma"#,
+        r#"grammar; Term = { "(" <n:"Num"> , ")" => () };"#,
+        r#"                         ~~~~~                "#,
+    );
+}
+
+#[test]
+fn named_symbols_before_comma_at_end_of_line() {
+    check_err(
+        r#"named symbols \(like `"Num"`\) require a custom action$"#,
+        r#"grammar; Term = { <n:"Num">, // number
+                             "(" <Term> ")" };"#,
+        r#"                     ~~~~~            "#,
     );
 }
 

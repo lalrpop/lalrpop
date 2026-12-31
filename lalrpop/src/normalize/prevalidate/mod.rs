@@ -8,6 +8,7 @@ use crate::collections::{Multimap, set};
 use crate::grammar::consts::*;
 use crate::grammar::parse_tree::*;
 use crate::grammar::repr as r;
+use crate::tls::Tls;
 use crate::util::Sep;
 use string_cache::DefaultAtom as Atom;
 
@@ -34,6 +35,16 @@ pub fn validate(grammar: &Grammar) -> NormResult<()> {
     };
 
     validator.validate()
+}
+
+/// Alternatives usually go on separate lines, so if `next` starts right after the
+/// `,` that ends `alternative`, that `,` may have been meant as a token to match.
+fn comma_within_line(alternative: &Alternative, next: &Alternative) -> bool {
+    let file_text = Tls::file_text();
+    let between = file_text.span_text(Span(alternative.span.1, next.span.0));
+    between
+        .split_once(',')
+        .is_some_and(|(_, after_comma)| !after_comma.contains('\n'))
 }
 
 struct Validator<'grammar> {
@@ -148,8 +159,8 @@ impl Validator<'_> {
 
                     self.validate_precedence(&data.alternatives)?;
 
-                    for alternative in &data.alternatives {
-                        self.validate_alternative(alternative)?;
+                    for (i, alternative) in data.alternatives.iter().enumerate() {
+                        self.validate_alternative(alternative, data.alternatives.get(i + 1))?;
                     }
                 }
                 GrammarItem::InternToken(..) => {}
@@ -245,7 +256,11 @@ impl Validator<'_> {
         Ok(())
     }
 
-    fn validate_alternative(&self, alternative: &Alternative) -> NormResult<()> {
+    fn validate_alternative(
+        &self,
+        alternative: &Alternative,
+        next: Option<&Alternative>,
+    ) -> NormResult<()> {
         self.validate_expr(&alternative.expr)?;
 
         let allowed_names = [
@@ -268,10 +283,16 @@ impl Validator<'_> {
             Symbols::Named(syms) => {
                 if alternative.action.is_none() {
                     let sym = syms.iter().map(|&(_, _, sym)| sym).next().unwrap();
+                    let hint = if next.is_some_and(|next| comma_within_line(alternative, next)) {
+                        "; an unquoted `,` ends the alternative, so write `\",\"` to match a comma"
+                    } else {
+                        ""
+                    };
                     return_err!(
                         sym.span,
-                        "named symbols (like `{}`) require a custom action",
-                        sym
+                        "named symbols (like `{}`) require a custom action{}",
+                        sym,
+                        hint
                     );
                 }
             }
